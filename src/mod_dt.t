@@ -21,12 +21,14 @@ contains
     double precision   :: trac_alfa, trac_dmax, trac_tau, T_bott
     integer, parameter :: niter_print = 2000
   
-    if (dtpar<=zero) then
+    ! TRAC needs fresh per-cell cutoffs even when the timestep is prescribed.
+    if (dtpar<=zero.or.phys_trac) then
       dtmin_mype  = bigdouble
       cmax_mype   = zero
       tco_mype    = zero
       Tmax_mype   = zero
-      !$OMP PARALLEL DO PRIVATE(igrid,qdtnew,dtnew,dx^D) REDUCTION(min:dtmin_mype) REDUCTION(max:cmax_mype)
+      !$OMP PARALLEL DO PRIVATE(igrid,qdtnew,dtnew,dx^D) REDUCTION(min:dtmin_mype) &
+      !$OMP& REDUCTION(max:cmax_mype,tco_mype,Tmax_mype)
       do iigrid=1,igridstail_active; igrid=igrids_active(iigrid);
         dtnew=bigdouble
         dx^D=rnode(rpdx^D_,igrid);
@@ -36,22 +38,21 @@ contains
           ps(igrid)%dt(ixM^T)=bigdouble
         endif
         call getdt_courant_and_phys(ps(igrid)%w,ixG^LL,ixM^LL,qdtnew,dx^D,ps(igrid)%x,&
-             cmax_mype)
+             cmax_mype,tco_mype,Tmax_mype)
         dtnew=min(dtnew,qdtnew)
   
 !        call phys_get_dt(ps(igrid)%w,ixG^LL,ixM^LL,qdtnew,dx^D,ps(igrid)%x)
 !        dtnew=min(dtnew,qdtnew)
   
-        if (associated(usr_get_dt)) then
+        if (dtpar<=zero.and.associated(usr_get_dt)) then
            call usr_get_dt(ps(igrid)%w,ixG^LL,ixM^LL,qdtnew,dx^D,ps(igrid)%x)
            dtnew          = min(dtnew,qdtnew)
         end if
         dtmin_mype     = min(dtmin_mype,dtnew)
       end do
       !$OMP END PARALLEL DO
-    else
-       dtmin_mype=dtpar
     end if
+    if(dtpar>zero) dtmin_mype=dtpar
   
     if (dtmin_mype<dtmin) then
        write(unitterm,*)"Error: Time step too small!", dtmin_mype
@@ -153,7 +154,7 @@ contains
     contains
   
       !> compute CFL limited dt (for variable time stepping)
-      subroutine getdt_courant_and_phys(w,ixI^L,ixO^L,dtnew,dx^D,x,cmax_mype)
+      subroutine getdt_courant_and_phys(w,ixI^L,ixO^L,dtnew,dx^D,x,cmax_mype,tco_mype,Tmax_mype)
         use mod_global_parameters
         use mod_physics, only: phys_get_cmax, &
                                phys_get_tcutoff,phys_get_auxiliary, phys_to_primitive
@@ -161,7 +162,7 @@ contains
         integer, intent(in) :: ixI^L, ixO^L
         double precision, intent(in) :: x(ixI^S,1:ndim)
         double precision, intent(in)    :: dx^D
-        double precision, intent(inout) :: w(ixI^S,1:nw), dtnew, cmax_mype
+        double precision, intent(inout) :: w(ixI^S,1:nw), dtnew, cmax_mype, tco_mype, Tmax_mype
   
         double precision :: courantmax, dxinv(1:ndim), courantmaxtot, courantmaxtots
         double precision :: cmax(ixI^S), cmaxtot(ixI^S), wprim(ixI^S,1:nw)

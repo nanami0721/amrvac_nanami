@@ -1506,13 +1506,16 @@ contains
            .not.(total_energy.or.mhd_internal_e)) &
           call mpistop('Yin-Yang GLM requires total or internal energy')
       end if
+      if(mhd_hyperbolic_tc.and.(yy_ct_experimental.or.mhd_hyperbolic_tc_use_perp)) &
+        call mpistop("Yin-Yang hyperbolic conduction requires GLM and field-aligned heat flux")
+      if(mhd_trac.and.mhd_trac_type/=2) call mpistop("Yin-Yang MHD supports only LTRAC (mhd_trac_type=2)")
       if(mhd_semirelativistic.or.mhd_hydrodynamic_e.or.mhd_uawsom.or. &
-         mhd_radiative_transfer.or.mhd_radiative_cooling.or.mhd_radiation_fld.or. &
-         mhd_thermal_conduction.or.mhd_hyperbolic_tc.or.mhd_trac.or. &
+         mhd_radiative_transfer.or.mhd_radiation_fld.or. &
+         mhd_thermal_conduction.or. &
          mhd_rotating_frame.or.mhd_viscosity.or.mhd_hall.or.mhd_ambipolar.or. &
          mhd_magnetofriction.or.mhd_cak_force.or.mhd_equi_thermal.or.mhd_fip.or. &
          mhd_eta/=0.d0.or.mhd_eta_hyper/=0.d0.or.mhd_etah/=0.d0) &
-        call mpistop('yinyang supports ideal MHD with optional user gravity only')
+        call mpistop('Unsupported physics option in Yin-Yang MHD')
     end if
 
     if(mhd_radiative_transfer) call rt_sc_setup()
@@ -3289,7 +3292,7 @@ contains
     double precision :: Te(ixI^S),lts(ixI^S)
     double precision, dimension(1:ndim) :: Bdir, bunitvec
     double precision, dimension(ixI^S,1:ndim) :: gradT
-    double precision :: ltrc,ltrp,altr
+    double precision :: ltrc,ltrp,altr,field_scale
     ! TRAC-7 (Johnston et al. 2021, A&A 654 A2) field-aligned local method
     double precision :: Q_heat(ixI^S), ne(ixI^S), nH_arr(ixI^S)
     double precision :: Bvec(1:ndir)
@@ -3468,100 +3471,36 @@ contains
         call gradientF(Te,x,ixI^L,hxP^L,idims,gradT(ixI^S,idims),1,.true.)
         call gradientF(Te,x,ixI^L,jxP^L,idims,gradT(ixI^S,idims),1,.false.)
       end do
-      ! b unit vector: magnetic field direction vector
-      if(B0field) then
-       {do ix^DB=ixPmin^DB,ixPmax^DB\}
-          ^D&bdir(^D)=w({ix^D},iw_mag(^D))+block%B0({ix^D},^D,0)\
-          {^IFTWOD
-          if(Bdir(1)/=0.d0) then
-            bunitvec(1)=sign(1.d0,Bdir(1))/dsqrt(1.d0+(Bdir(2)/Bdir(1))**2)
-          else
-            bunitvec(1)=0.d0
-          end if
-          if(Bdir(2)/=0.d0) then
-            bunitvec(2)=sign(1.d0,Bdir(2))/dsqrt(1.d0+(Bdir(1)/Bdir(2))**2)
-          else
-            bunitvec(2)=0.d0
-          end if
-          }
-          {^IFTHREED
-          if(Bdir(1)/=0.d0) then
-            bunitvec(1)=sign(1.d0,Bdir(1))/dsqrt(1.d0+(Bdir(2)/Bdir(1))**2+(Bdir(3)/Bdir(1))**2)
-          else
-            bunitvec(1)=0.d0
-          end if
-          if(Bdir(2)/=0.d0) then
-            bunitvec(2)=sign(1.d0,Bdir(2))/dsqrt(1.d0+(Bdir(1)/Bdir(2))**2+(Bdir(3)/Bdir(2))**2)
-          else
-            bunitvec(2)=0.d0
-          end if
-          if(Bdir(3)/=0.d0) then
-            bunitvec(3)=sign(1.d0,Bdir(3))/dsqrt(1.d0+(Bdir(1)/Bdir(3))**2+(Bdir(2)/Bdir(3))**2)
-          else
-            bunitvec(3)=0.d0
-          end if
-          }
-          ! temperature length scale inversed
-          lts(ix^D)=abs(^D&gradT({ix^D},^D)*bunitvec(^D)+)/Te(ix^D)
-          ! fraction of cells size to temperature length scale
-          lts(ix^D)=min(^D&block%ds({ix^D},^D))*lts(ix^D)
-          lts(ix^D)=max(one,(exp(lts(ix^D))/ltrc)**ltrp)
-       {end do\}
-      else
-       {do ix^DB=ixPmin^DB,ixPmax^DB\}
-         {^IFTWOD
-          if(w(ix^D,iw_mag(1))/=0.d0) then
-            bunitvec(1)=sign(1.d0,w(ix^D,iw_mag(1)))/dsqrt(1.d0+(w(ix^D,iw_mag(2))/w(ix^D,iw_mag(1)))**2)
-          else
-            bunitvec(1)=0.d0
-          end if
-          if(w(ix^D,iw_mag(2))/=0.d0) then
-            bunitvec(2)=sign(1.d0,w(ix^D,iw_mag(2)))/dsqrt(1.d0+(w(ix^D,iw_mag(1))/w(ix^D,iw_mag(2)))**2)
-          else
-            bunitvec(2)=0.d0
-          end if
-         }
-         {^IFTHREED
-          if(w(ix^D,iw_mag(1))/=0.d0) then
-            bunitvec(1)=sign(1.d0,w(ix^D,iw_mag(1)))/dsqrt(1.d0+(w(ix^D,iw_mag(2))/w(ix^D,iw_mag(1)))**2+&
-              (w(ix^D,iw_mag(3))/w(ix^D,iw_mag(1)))**2)
-          else
-            bunitvec(1)=0.d0
-          end if
-          if(w(ix^D,iw_mag(2))/=0.d0) then
-            bunitvec(2)=sign(1.d0,w(ix^D,iw_mag(2)))/dsqrt(1.d0+(w(ix^D,iw_mag(1))/w(ix^D,iw_mag(2)))**2+&
-              (w(ix^D,iw_mag(3))/w(ix^D,iw_mag(2)))**2)
-          else
-            bunitvec(2)=0.d0
-          end if
-          if(w(ix^D,iw_mag(3))/=0.d0) then
-            bunitvec(3)=sign(1.d0,w(ix^D,iw_mag(3)))/dsqrt(1.d0+(w(ix^D,iw_mag(1))/w(ix^D,iw_mag(3)))**2+&
-              (w(ix^D,iw_mag(2))/w(ix^D,iw_mag(3)))**2)
-          else
-            bunitvec(3)=0.d0
-          end if
-         }
-          ! temperature length scale inversed
-          lts(ix^D)=abs(^D&gradT({ix^D},^D)*bunitvec(^D)+)/Te(ix^D)
-          ! fraction of cells size to temperature length scale
-          lts(ix^D)=min(^D&block%ds({ix^D},^D))*lts(ix^D)
-          lts(ix^D)=max(one,(exp(lts(ix^D))/ltrc)**ltrp)
-       {end do\}
-      end if
-  
+      {do ix^DB=ixPmin^DB,ixPmax^DB\}
+        bdir=w(ix^D,iw_mag(1:ndim))
+        if(B0field) bdir=bdir+block%B0(ix^D,1:ndim,0)
+        field_scale=maxval(abs(bdir))
+        if(field_scale>zero) then
+          bdir=bdir/field_scale
+          bunitvec=bdir/sqrt(sum(bdir**2))
+        else
+          bunitvec=zero
+        end if
+        lts(ix^D)=min(^D&block%ds({ix^D},^D))*abs(^D&gradT({ix^D},^D)*bunitvec(^D)+)/Te(ix^D)
+        ! Leave headroom for the three-point smoothing sum.
+        lts(ix^D)=exp(min(log(huge(one)/16.d0),ltrp*max(zero,lts(ix^D)-log(ltrc))))
+        ! The gradient has been consumed. Keep this cell's smoothing weights.
+        gradT(ix^D,1:ndim)=bunitvec**2
+      {end do\}
+
       ! need one ghost layer for thermal conductivity
       ixP^L=ixO^L^LADD1;
      {do ix^DB=ixPmin^DB,ixPmax^DB\}
         {^IFTWOD
-        altr=0.25d0*((lts(ix1-1,ix2)+two*lts(ix^D)+lts(ix1+1,ix2))*bunitvec(1)**2+&
-                     (lts(ix1,ix2-1)+two*lts(ix^D)+lts(ix1,ix2+1))*bunitvec(2)**2)
-        block%wextra(ix^D,Tcoff_)=Te(ix^D)*altr**0.4d0
+        altr=0.25d0*((lts(ix1-1,ix2)+two*lts(ix^D)+lts(ix1+1,ix2))*gradT(ix^D,1)+&
+                     (lts(ix1,ix2-1)+two*lts(ix^D)+lts(ix1,ix2+1))*gradT(ix^D,2))
+        block%wextra(ix^D,Tcoff_)=Te(ix^D)*max(one,altr)**0.4d0
         }
         {^IFTHREED
-        altr=0.25d0*((lts(ix1-1,ix2,ix3)+two*lts(ix^D)+lts(ix1+1,ix2,ix3))*bunitvec(1)**2+&
-                     (lts(ix1,ix2-1,ix3)+two*lts(ix^D)+lts(ix1,ix2+1,ix3))*bunitvec(2)**2+&
-                     (lts(ix1,ix2,ix3-1)+two*lts(ix^D)+lts(ix1,ix2,ix3+1))*bunitvec(3)**2)
-        block%wextra(ix^D,Tcoff_)=Te(ix^D)*altr**0.4d0
+        altr=0.25d0*((lts(ix1-1,ix2,ix3)+two*lts(ix^D)+lts(ix1+1,ix2,ix3))*gradT(ix^D,1)+&
+                     (lts(ix1,ix2-1,ix3)+two*lts(ix^D)+lts(ix1,ix2+1,ix3))*gradT(ix^D,2)+&
+                     (lts(ix1,ix2,ix3-1)+two*lts(ix^D)+lts(ix1,ix2,ix3+1))*gradT(ix^D,3))
+        block%wextra(ix^D,Tcoff_)=Te(ix^D)*max(one,altr)**0.4d0
         }
      {end do\}
     case(7)

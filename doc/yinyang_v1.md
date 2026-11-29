@@ -50,9 +50,15 @@ proper rotation `(x,y,z) -> (-x,z,y)` of the Yin frame.
 
 Cost-weighted automatic load balancing, local timesteps, non-experimental CT,
 B0 splitting, particles, multigrid, angular periodicity, partial-state exchange,
-extra/auxiliary state and additional HD/MHD source modules other than optional
-MHD user gravity are rejected.
-Central gravity has passed the equilibrium validation described below; coronal conduction/radiation remain unsupported. User source and boundary callbacks
+extra/auxiliary primary state and most additional HD/MHD sources are rejected.
+MHD allows user gravity and local optically thin radiative cooling
+(`mhd_radiative_cooling=T`). For the Iijima LTRAC cutoff and radiative-loss
+correction add `mhd_trac=T, mhd_trac_type=2` in `&mhd_list`.
+The two patches compute the cutoff from the filled MHD state and share the
+peak temperature used to limit it. GLM also supports field-aligned hyperbolic conduction
+(`mhd_hyperbolic_tc=T`, `mhd_hyperbolic_tc_use_perp=F`). The STS conduction
+path and radiative transfer remain disabled. Central gravity has passed the equilibrium validation described below.
+User source and boundary callbacks
 must use the appropriate patch frame; no automatic transformation of arbitrary
 user callbacks is possible. Scalar prescribed velocities are likewise local
 components, not automatically a common Cartesian velocity on both patches.
