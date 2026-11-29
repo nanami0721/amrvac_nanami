@@ -112,10 +112,11 @@ module mod_supertimestepping
     end subroutine subr3
 
     !>sts_get_ncycles 
-    function subr4(dt,dtnew,dt_modified) result(s)
+    function subr4(dt,dtnew,dt_modified,yy_sts_energy) result(s)
       double precision,intent(in) :: dtnew
       double precision,intent(inout) :: dt
       logical,intent(inout) :: dt_modified
+      logical,intent(in) :: yy_sts_energy
       integer :: s
     end function subr4
 
@@ -145,6 +146,7 @@ module mod_supertimestepping
     integer :: nwbc
     logical :: types_initialized
     logical :: evolve_magnetic_field
+    logical :: yy_sts_energy
     procedure (subr1), pointer, nopass :: sts_set_sources
     procedure (subr2), pointer, nopass :: sts_getdt
     procedure (subr5), pointer, nopass :: sts_before_first_cycle, sts_after_last_cycle
@@ -168,6 +170,7 @@ contains
     if(.not. sts_initialized) then  
       nullify(head_sts_terms)
       call sts_params_read(par_files)
+      if(yinyang_enabled.and.sts_ncycles<1) call mpistop('Yin-Yang STS requires sts_ncycles >= 1')
       sts_dtpar=sts_dtpar/dble(ndim)
       sts_initialized = .true.
       if(sts_method .eq. 1) then
@@ -215,12 +218,13 @@ contains
   !> startVar, nflux (making endVar=startVar+nflux-1) indices of start and number of the variables that need fix conservation
   !> startwbc, nwbc indices of start and number of the variables that need ghost cell exchange
   !> These terms implemented by an element of the derived type sts_term are put in a linked list
-  subroutine add_sts_method(sts_getdt, sts_set_sources, startVar, nflux, startwbc, nwbc, evolve_B)
+  subroutine add_sts_method(sts_getdt, sts_set_sources, startVar, nflux, startwbc, nwbc, evolve_B, yy_sts_energy)
     use mod_global_parameters
     use mod_ghostcells_update
 
     integer, intent(in) :: startVar, nflux, startwbc, nwbc
     logical, intent(in) :: evolve_B
+    logical, optional, intent(in) :: yy_sts_energy
 
     interface
 
@@ -259,6 +263,8 @@ contains
     temp%nwbc = nwbc
     temp%types_initialized = .false.
     temp%evolve_magnetic_field=evolve_B
+    temp%yy_sts_energy=.false.
+    if(present(yy_sts_energy)) temp%yy_sts_energy=yy_sts_energy
 
     ! get_bc_comm_type frees the previous committed type before rebuilding, so every
     ! handle must start as a null datatype rather than whatever the allocation left.
@@ -318,20 +324,29 @@ contains
   end subroutine set_error_handling_to_head
 
   !> method used to set the number of cycles for the STS1 method
-  function sts_get_ncycles1(dt,dtnew,dt_modified) result(is)
+  function sts_get_ncycles1(dt,dtnew,dt_modified,yy_sts_energy) result(is)
     double precision,intent(in) :: dtnew
     double precision,intent(inout) :: dt
     logical,intent(inout) :: dt_modified
-    integer :: is
+    logical,intent(in) :: yy_sts_energy
+    integer :: is, max_cycles
+    double precision :: ss
 
-    double precision    :: ss
+    max_cycles=sts_ncycles
+    if(yy_sts_energy) then
+      ! Keep an odd RKL2 stage count within the configured budget.
+      if(mod(max_cycles,2)==0) max_cycles=max_cycles-1
+      if(max_cycles==1) then
+        is=sts_explicit_step(dt,dtnew,dt_modified)
+        return
+      end if
+    end if
 
-    !!ss is now limit of dt because of sts_ncycles
-    ss = dtnew*((2.d0*sts_ncycles+1)**2-9.d0)/16.d0
+    ss=dtnew*((2.d0*max_cycles+1)**2-9.d0)/16.d0
     if(dt>ss) then
       dt_modified = .true.
       dt = ss
-      is = sts_ncycles
+      is=max_cycles
     else
       ss = dt/dtnew
       ! get number of sub-steps of supertime stepping (Meyer 2012 MNRAS 422,2102)
@@ -340,26 +355,33 @@ contains
       else
         is=ceiling((dsqrt(9.d0+16.d0*ss)-1.d0)*0.5d0)
         is=is/2*2+1
+        if(yy_sts_energy) is=min(is,max_cycles)
       end if
     end if
 
   end function sts_get_ncycles1
 
   !> method used to set the number of cycles for the STS2 method
-  function sts_get_ncycles2(dt,dtnew,dt_modified) result(is)
+  function sts_get_ncycles2(dt,dtnew,dt_modified,yy_sts_energy) result(is)
     double precision,intent(in) :: dtnew
     double precision,intent(inout) :: dt
     logical,intent(inout) :: dt_modified
+    logical,intent(in) :: yy_sts_energy
     integer :: is
 
     double precision    :: ss,rr
     integer:: ncycles
 
+    if(yy_sts_energy.and.sts_ncycles==1) then
+      is=sts_explicit_step(dt,dtnew,dt_modified)
+      return
+    end if
+
     rr = dt/dtnew
     !print*, dt, " --DTEXPL-- ", dtnew, ", rr ",rr
     ncycles = sts_ncycles 
     !print*, "NCYCLES BEFORE ",ncycles
-    ss=sum_chev(nu_sts,ncycles,rr)
+    ss=sum_chev(nu_sts,ncycles,rr,yy_sts_energy)
     !print*, "NCYCLES AFTER ",ncycles
     is = ncycles
     !print*, "SUMCHEV ", ss, " NCYCLES ", is
@@ -369,6 +391,18 @@ contains
     endif
 
   end function sts_get_ncycles2
+
+  integer function sts_explicit_step(dt,dt_expl,dt_modified) result(ncycles)
+    double precision,intent(inout) :: dt
+    double precision,intent(in) :: dt_expl
+    logical,intent(inout) :: dt_modified
+
+    ncycles=1
+    if(dt>dt_expl) then
+      dt=dt_expl
+      dt_modified=.true.
+    end if
+  end function
 
   !> This sets the explicit dt and calculates the number of cycles for each of the terms implemented with STS.
   function set_dt_sts_ncycles(my_dt) result(dt_modified)
@@ -380,7 +414,7 @@ contains
 
     double precision :: dtnew,dtmin_mype
     double precision    :: dx^D, ss
-    integer:: iigrid, igrid, ncycles
+    integer:: iigrid, igrid, ncycles, sts_comm
     type(sts_term), pointer  :: temp,oldTemp
     nullify(oldTemp)
     temp => head_sts_terms
@@ -399,8 +433,11 @@ contains
          dtmin_mype=min(dtmin_mype, sts_dtpar * temp%sts_getdt(ps(igrid)%w,ixG^LL,ixM^LL,dx^D,ps(igrid)%x))
       end do
       !$OMP END PARALLEL DO
-      call MPI_ALLREDUCE(dtmin_mype,dtnew,1,MPI_DOUBLE_PRECISION,MPI_MIN,icomm,ierrmpi)
-      temp%s = sts_get_ncycles(my_dt,dtnew,dt_modified2)
+      ! Both patches need the same stability limit and hence the same stage count.
+      sts_comm=icomm
+      if(yinyang_enabled.and.temp%yy_sts_energy) sts_comm=MPI_COMM_WORLD
+      call MPI_ALLREDUCE(dtmin_mype,dtnew,1,MPI_DOUBLE_PRECISION,MPI_MIN,sts_comm,ierrmpi)
+      temp%s = sts_get_ncycles(my_dt,dtnew,dt_modified2,yinyang_enabled.and.temp%yy_sts_energy)
 
       !print*, "NCYCLES ", temp%s, dt_modified2, my_dt, dtnew
       temp%dt_expl = dtnew
@@ -415,7 +452,8 @@ contains
         my_dt1 = my_dt
         dt_modified1 = .false.
         do while(.not. associated(oldTemp,temp))  
-         oldTemp%s = sts_get_ncycles(my_dt1,oldTemp%dt_expl,dt_modified1) 
+         oldTemp%s = sts_get_ncycles(my_dt1,oldTemp%dt_expl,dt_modified1, &
+           yinyang_enabled.and.oldTemp%yy_sts_energy)
          !check dt is not modified again, and this should not happen, except for bug in sts_get_ncycles1,2
          if(dt_modified1) call mpistop("sts dt modified twice")
          oldTemp=>oldTemp%next
@@ -438,16 +476,19 @@ contains
 
   END FUNCTION chev
 
-  FUNCTION sum_chev(nu,N,limMax)
+  FUNCTION sum_chev(nu,N,limMax,yy_sts_energy)
     double precision, intent(in) :: nu,limmax
     integer, intent(inout)       ::  N
-    double precision             :: sum_chev, tmp
+    logical, intent(in) :: yy_sts_energy
+    double precision             :: sum_chev
 
-    integer :: j
+    integer :: j, max_cycles
 
+    max_cycles=N-1
+    if(yy_sts_energy) max_cycles=N
     j=1
     sum_chev = 0d0
-    do while (j < N .and. sum_chev < limMax)
+    do while (j<=max_cycles.and.sum_chev<limMax)
       sum_chev = sum_chev + chev(j,nu,N)
       j=j+1
     enddo
@@ -491,11 +532,13 @@ contains
       call init_comm_fix_conserve(1,ndim,temp%nflux)
 
       sts_app_id = sts_app_id + 1
-      if(associated(temp%sts_before_first_cycle)) then
+      if(associated(temp%sts_before_first_cycle).or.(yinyang_enabled.and.temp%yy_sts_energy)) then
         prolong_flag=prolongprimitive
         coarsen_flag=coarsenprimitive
         prolongprimitive=.false.
         coarsenprimitive=.false.
+      end if
+      if(associated(temp%sts_before_first_cycle)) then
         do iigrid=1,igridstail; igrid=igrids(iigrid);
           ^D&dxlevel(^D)=rnode(rpdx^D_,igrid);
           block=>ps(igrid)
@@ -536,9 +579,16 @@ contains
         temp%types_initialized = .true.
       end if
 
+      if(yinyang_enabled.and.temp%yy_sts_energy) then
+        ! Build the first stencil from staged energy too. Restricting total
+        ! energy before conversion can retain unresolved kinetic/magnetic energy.
+        call getbc(global_time,0.d0,ps,temp%startwbc,temp%nwbc,yy_sts_energy=.true.)
+      end if
       sumbj=0.d0
       do j=1,temp%s
-        if(j .eq. temp%s .and. (sumbj + bj(j)) * temp%dt_expl > my_dt) then
+        if(yinyang_enabled.and.temp%yy_sts_energy.and.sts_ncycles==1) then
+          dtj=my_dt
+        else if(j .eq. temp%s .and. (sumbj + bj(j)) * temp%dt_expl > my_dt) then
           dtj = my_dt - sumbj * temp%dt_expl
         else
           dtj = bj(j)* temp%dt_expl
@@ -603,7 +653,7 @@ contains
           type_recv_p=>temp%type_recv_p_sts_2
           call getbc(global_time,0.d0,ps,temp%startVar,temp%nflux)
         else
-          call getbc(global_time,0.d0,ps,temp%startwbc,temp%nwbc)
+          call getbc(global_time,0.d0,ps,temp%startwbc,temp%nwbc,yy_sts_energy=temp%yy_sts_energy)
         end if
       end do
 
@@ -613,8 +663,10 @@ contains
           block=>ps(igrid)
           call temp%sts_after_last_cycle(ixG^LL,ixG^LL,ps(igrid)%w,ps(igrid)%x)
         end do
-        prolongprimitive  = prolong_flag
-        coarsenprimitive = coarsen_flag
+      end if
+      if(associated(temp%sts_before_first_cycle).or.(yinyang_enabled.and.temp%yy_sts_energy)) then
+        prolongprimitive=prolong_flag
+        coarsenprimitive=coarsen_flag
       end if
       deallocate(bj)
 
@@ -687,11 +739,19 @@ contains
       call init_comm_fix_conserve(1,ndim,temp%nflux)
 
       sts_app_id = sts_app_id + 1
+      if(yinyang_enabled.and.temp%yy_sts_energy) then
+        do iigrid=1,igridstail; igrid=igrids(iigrid);
+          ps2(igrid)%x=>ps(igrid)%x
+          ps2(igrid)%dvolume=>ps(igrid)%dvolume
+        end do
+      end if
+      if(associated(temp%sts_before_first_cycle).or.(yinyang_enabled.and.temp%yy_sts_energy)) then
+        prolong_flag=prolongprimitive
+        coarsen_flag=coarsenprimitive
+        prolongprimitive=.false.
+        coarsenprimitive=.false.
+      end if
       if(associated(temp%sts_before_first_cycle)) then
-        prolong_flag = prolongprimitive
-        coarsen_flag = coarsenprimitive
-        prolongprimitive = .false.
-        coarsenprimitive = .false.
         total_energy_flag=phys_total_energy
         phys_total_energy=.false.
         !$OMP PARALLEL DO PRIVATE(igrid)
@@ -773,6 +833,11 @@ contains
         end if
         temp%types_initialized = .true.
       end if
+      if(yinyang_enabled.and.temp%yy_sts_energy) then
+        ! Build the first stencil from staged energy too. Restricting total
+        ! energy before conversion can retain unresolved kinetic/magnetic energy.
+        call getbc(global_time,0.d0,ps,temp%startwbc,temp%nwbc,yy_sts_energy=.true.)
+      end if
       dtj = cmut*my_dt
       if (lb_diagnose) lb_t0_tc = MPI_WTIME()
       if(stagger_grid) then
@@ -852,7 +917,7 @@ contains
         type_recv_p=>temp%type_recv_p_sts_2
         call getbc(global_time,0.d0,ps1,temp%startVar,temp%nflux)
       else
-        call getbc(global_time,0.d0,ps1,temp%startwbc,temp%nwbc)
+        call getbc(global_time,0.d0,ps1,temp%startwbc,temp%nwbc,yy_sts_energy=temp%yy_sts_energy)
       end if
       !!first step end
 
@@ -947,7 +1012,7 @@ contains
           type_recv_p=>temp%type_recv_p_sts_2
           call getbc(global_time,0.d0,tmpPs2,temp%startVar,temp%nflux)
         else
-          call getbc(global_time,0.d0,tmpPs2,temp%startwbc,temp%nwbc)
+          call getbc(global_time,0.d0,tmpPs2,temp%startwbc,temp%nwbc,yy_sts_energy=temp%yy_sts_energy)
         end if
         evenstep=.not.evenstep
       end do
@@ -964,8 +1029,6 @@ contains
         !$OMP END PARALLEL DO
         if (lb_diagnose) lb_tc_accum = lb_tc_accum + (MPI_WTIME() - lb_t0_tc)
         phys_total_energy=total_energy_flag
-        prolongprimitive  = prolong_flag
-        coarsenprimitive = coarsen_flag
       else
         if(stagger_grid) then
           !$OMP PARALLEL DO PRIVATE(igrid)
@@ -983,6 +1046,10 @@ contains
         end if
       end if
 
+      if(associated(temp%sts_before_first_cycle).or.(yinyang_enabled.and.temp%yy_sts_energy)) then
+        prolongprimitive=prolong_flag
+        coarsenprimitive=coarsen_flag
+      end if
       deallocate(bj)
 
       if(.not.temp%evolve_magnetic_field) then

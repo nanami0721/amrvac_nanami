@@ -1034,7 +1034,7 @@ contains
       if(ndim==1) then
         call add_sts_method(mhd_get_tc_dt_hd,mhd_sts_set_source_tc_hd,e_,1,e_,1,.false.)
       else
-        call add_sts_method(mhd_get_tc_dt_mhd,mhd_sts_set_source_tc_mhd,e_,1,e_,1,.false.)
+        call add_sts_method(mhd_get_tc_dt_mhd,mhd_sts_set_source_tc_mhd,e_,1,e_,1,.false.,yy_sts_energy=.true.)
       end if
       if(.not.mhd_internal_e) call set_conversion_methods_to_head(phys_e_to_ei, phys_ei_to_e)
       call set_error_handling_to_head(mhd_tc_handle_small_e)
@@ -1511,7 +1511,6 @@ contains
       if(mhd_trac.and.mhd_trac_type/=2) call mpistop("Yin-Yang MHD supports only LTRAC (mhd_trac_type=2)")
       if(mhd_semirelativistic.or.mhd_hydrodynamic_e.or.mhd_uawsom.or. &
          mhd_radiative_transfer.or.mhd_radiation_fld.or. &
-         mhd_thermal_conduction.or. &
          mhd_rotating_frame.or.mhd_viscosity.or.mhd_hall.or.mhd_ambipolar.or. &
          mhd_magnetofriction.or.mhd_cak_force.or.mhd_equi_thermal.or.mhd_fip.or. &
          mhd_eta/=0.d0.or.mhd_eta_hyper/=0.d0.or.mhd_etah/=0.d0) &
@@ -3938,7 +3937,7 @@ contains
     integer                         :: idimE,idimN
 
     if(.not.allocated(vcts%vbarC)) then
-      allocate(vcts%vbarC(ixI^S,1:ndir,2),vcts%vbarLC(ixI^S,1:ndir,2),vcts%vbarRC(ixI^S,1:ndir,2))
+      allocate(vcts%vbarC(ixI^S,1:ndir,2))
       allocate(vcts%cbarmin(ixI^S,1:ndim),vcts%cbarmax(ixI^S,1:ndim))
     end if
     ! Store magnitude of characteristics
@@ -3953,16 +3952,12 @@ contains
     idimN=mod(idim,ndir)+1 ! 'Next' direction
     idimE=mod(idim+1,ndir)+1 ! Electric field direction
     ! Store velocities
-    vcts%vbarLC(ixO^S,idim,1)=wLp(ixO^S,mom(idimN))
-    vcts%vbarRC(ixO^S,idim,1)=wRp(ixO^S,mom(idimN))
-    vcts%vbarC(ixO^S,idim,1)=(vcts%cbarmax(ixO^S,idim)*vcts%vbarLC(ixO^S,idim,1) &
-         +vcts%cbarmin(ixO^S,idim)*vcts%vbarRC(ixO^S,idim,1))&
+    vcts%vbarC(ixO^S,idim,1)=(vcts%cbarmax(ixO^S,idim)*wLp(ixO^S,mom(idimN)) &
+         +vcts%cbarmin(ixO^S,idim)*wRp(ixO^S,mom(idimN)))&
         /(vcts%cbarmax(ixO^S,idim)+vcts%cbarmin(ixO^S,idim))
 
-    vcts%vbarLC(ixO^S,idim,2)=wLp(ixO^S,mom(idimE))
-    vcts%vbarRC(ixO^S,idim,2)=wRp(ixO^S,mom(idimE))
-    vcts%vbarC(ixO^S,idim,2)=(vcts%cbarmax(ixO^S,idim)*vcts%vbarLC(ixO^S,idim,2) &
-         +vcts%cbarmin(ixO^S,idim)*vcts%vbarRC(ixO^S,idim,2))&
+    vcts%vbarC(ixO^S,idim,2)=(vcts%cbarmax(ixO^S,idim)*wLp(ixO^S,mom(idimE)) &
+         +vcts%cbarmin(ixO^S,idim)*wRp(ixO^S,mom(idimE)))&
         /(vcts%cbarmax(ixO^S,idim)+vcts%cbarmin(ixO^S,idim))
 
   end subroutine mhd_get_ct_velocity_hll

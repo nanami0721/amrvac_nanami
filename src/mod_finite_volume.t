@@ -114,7 +114,35 @@ contains
 
   !> finite volume method
   subroutine finite_volume(method,qdt,dtfactor,ixI^L,ixO^L,idims^LIM, &
-       qtC,sCT,qt,snew,fC,fE,dxs,x,ct_phase,ct_work)
+       qtC,sCT,qt,snew,fC,fE,dxs,x,ct_phase,ct_work,ct_primitive)
+    use mod_global_parameters
+    integer, optional, intent(in) :: ct_phase
+    integer, intent(in)                                   :: method
+    double precision, intent(in)                          :: qdt, dtfactor, qtC, qt, dxs(ndim)
+    integer, intent(in)                                   :: ixI^L, ixO^L, idims^LIM
+    double precision, dimension(ixI^S,1:ndim), intent(in) :: x
+    double precision, dimension(ixI^S,1:nwflux,1:ndim)    :: fC
+    double precision, dimension(ixI^S,sdim:3)             :: fE
+    type(state)                                           :: sCT, snew
+
+    type(ct_velocity), optional, target, intent(inout) :: ct_work
+    double precision, optional, intent(inout) :: ct_primitive(ixI^S,1:nw)
+    double precision :: local_primitive(ixI^S,1:nw)
+    logical :: reuse_primitive
+
+    if(present(ct_primitive)) then
+      reuse_primitive=.false.
+      if(present(ct_phase)) reuse_primitive=ct_phase==ct_stage_apply
+      call finite_volume_kernel(method,qdt,dtfactor,ixI^L,ixO^L,idims^LIM, &
+           qtC,sCT,qt,snew,fC,fE,dxs,x,ct_phase,ct_work,ct_primitive,reuse_primitive)
+    else
+      call finite_volume_kernel(method,qdt,dtfactor,ixI^L,ixO^L,idims^LIM, &
+           qtC,sCT,qt,snew,fC,fE,dxs,x,ct_phase,ct_work,local_primitive,.false.)
+    end if
+  end subroutine finite_volume
+
+  subroutine finite_volume_kernel(method,qdt,dtfactor,ixI^L,ixO^L,idims^LIM, &
+       qtC,sCT,qt,snew,fC,fE,dxs,x,ct_phase,ct_work,wprim,reuse_primitive)
     use mod_physics
     use mod_variables
     use mod_global_parameters
@@ -135,7 +163,8 @@ contains
     type(state)                                           :: sCT, snew
 
     ! primitive w at cell center
-    double precision, dimension(ixI^S,1:nw) :: wprim
+    logical, intent(in) :: reuse_primitive
+    double precision, intent(inout) :: wprim(ixI^S,1:nw)
     !> primitive w^n, used only for the slopes in the VAC-type MUSCL-Hancock corrector
     double precision, dimension(ixI^S,1:nw) :: wprim_lim
     logical :: lim_old
@@ -179,8 +208,10 @@ contains
 
     if(phys_hd_mom_conserve_fix) need_hd_mom_flux = levmax>levmin
 
-    wprim=wCT
-    call phys_to_primitive(ixI^L,ixI^L,wprim,x)
+    if(.not.reuse_primitive) then
+      wprim=wCT
+      call phys_to_primitive(ixI^L,ixI^L,wprim,x)
+    end if
     if(phase/=ct_stage_apply) then
     ! typelimited='previous' (VAC): in the corrector of the Predictor_Corrector stepper with a
     ! Hancock predictor, take cell centres from wCT = w^{n+1/2} but the limited slopes from
@@ -1231,7 +1262,7 @@ contains
 
     end subroutine get_hlld2_modif_c
 
-  end subroutine finite_volume
+  end subroutine finite_volume_kernel
 
   !> Determine the upwinded wLC(ixL) and wRC(ixR) from w.
   !> the wCT is only used when PPM is exploited.

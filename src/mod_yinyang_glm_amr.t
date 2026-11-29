@@ -9,6 +9,7 @@ module mod_yinyang_glm_amr
   private
   public :: yy_glm_balance, yy_glm_exchange, yy_glm_basis, yy_glm_invalidate, yy_glm_report
   {^IFTHREED
+  public :: yy_exchange_samples
   public :: leaf_directory, index_directory, covering_leaf, domain_cells, radial_edge
   public :: build_directory, find_leaf, key_level, key_index, key_rank, key_grid, check_level_pair
   integer, parameter :: ndata=7, key_level=1, key_index=2, key_rank=5, key_grid=6, key_action=7
@@ -36,11 +37,11 @@ module mod_yinyang_glm_amr
     integer,allocatable :: first(:), next(:), handles(:), statuses(:,:), source_slot(:), stencil_start(:,:)
     double precision,allocatable :: source_basis(:,:,:,:,:), target_basis(:,:,:), displacement(:,:), span_inv(:,:,:)
     double precision,allocatable :: restriction_center(:,:)
-    double precision,allocatable :: weights(:,:), volume(:), send(:,:), recv(:,:)
+    double precision,allocatable :: weights(:,:), volume(:), send(:,:), recv(:,:), send_energy(:,:), recv_energy(:,:)
   end type
   type(mixed_plan),save :: interior_plan,corner_plan
   double precision,allocatable,save :: primitive(:,:,:,:)
-  integer(int64),save :: calls(2)=0_int64, samples(2)=0_int64, sites(4)=0_int64
+  integer(int64),save :: calls(2)=0_int64, samples(2)=0_int64, sites(4)=0_int64, energy_calls=0_int64
   double precision,save :: seconds(4)=0.d0
 
   type cell_stencil
@@ -360,9 +361,10 @@ contains
     }
   end subroutine
 
-  subroutine yy_glm_exchange(s,radial_only)
+  subroutine yy_glm_exchange(s,radial_only,energy_index)
     type(state),target,intent(inout) :: s(max_blocks)
     logical,intent(in) :: radial_only
+    integer,optional,intent(in) :: energy_index
     {^IFTHREED
     type(leaf_directory) :: directory
     integer :: phase
@@ -376,6 +378,13 @@ contains
       call cache_geometry(corner_plan,s)
       if(.not.allocated(primitive)) allocate(primitive(ixG^T,nw))
       seconds(1)=seconds(1)+MPI_WTIME()-before
+    end if
+    if(present(energy_index)) then
+      if(radial_only.or.energy_index/=iw_e.or.stagger_grid) &
+        call mpistop('Yin-Yang STS ghost exchange requires the interior cell-centered energy plan')
+      energy_calls=energy_calls+1_int64
+      call exchange_energy(s,interior_plan,energy_index)
+      return
     end if
     phase=merge(2,1,radial_only)
     calls(phase)=calls(phase)+1_int64
@@ -392,13 +401,17 @@ contains
   subroutine yy_glm_report()
     {^IFTHREED
     double precision :: maximum(4)
-    integer(int64) :: min_calls(2),max_calls(2),total_samples(2),total_sites(4)
+    integer(int64) :: min_calls(2),max_calls(2),total_samples(2),total_sites(4),min_energy_calls,max_energy_calls
     call MPI_REDUCE(calls,min_calls,2,MPI_INTEGER8,MPI_MIN,0,MPI_COMM_WORLD,ierrmpi)
     call MPI_REDUCE(calls,max_calls,2,MPI_INTEGER8,MPI_MAX,0,MPI_COMM_WORLD,ierrmpi)
     call MPI_REDUCE(samples,total_samples,2,MPI_INTEGER8,MPI_SUM,0,MPI_COMM_WORLD,ierrmpi)
     call MPI_REDUCE(sites,total_sites,4,MPI_INTEGER8,MPI_SUM,0,MPI_COMM_WORLD,ierrmpi)
     call MPI_REDUCE(seconds,maximum,4,MPI_DOUBLE_PRECISION,MPI_MAX,0,MPI_COMM_WORLD,ierrmpi)
+    call MPI_REDUCE(energy_calls,min_energy_calls,1,MPI_INTEGER8,MPI_MIN,0,MPI_COMM_WORLD,ierrmpi)
+    call MPI_REDUCE(energy_calls,max_energy_calls,1,MPI_INTEGER8,MPI_MAX,0,MPI_COMM_WORLD,ierrmpi)
     if(yy_world_rank==0) then
+      if(max_energy_calls>0_int64) write(*,'(a,2i14)') 'Yin-Yang mixed STS energy exchanges min / max: ', &
+        min_energy_calls,max_energy_calls
       write(*,'(a,4i14)') 'Yin-Yang mixed interior/corner exchange calls min then max: ',min_calls,max_calls
       write(*,'(a,2i14)') 'Yin-Yang mixed interior/corner samples sent: ',total_samples
       write(*,'(a,2i14)') 'Yin-Yang mixed interior/corner payload bytes: ',total_samples*nw*8_int64
@@ -727,7 +740,7 @@ contains
     type(mixed_plan),intent(in) :: plan
     integer,intent(in) :: g,t,idx(3)
     double precision,intent(inout) :: v(nw)
-    double precision :: sample(nw,3),value(nw),a(nw),b(nw),slopes(nw),center(nw)
+    double precision :: sample(nw,3),value(nw),a(nw),b(nw),center(nw)
     integer :: axis,k,point(3),slot
     center=v
     slot=plan%source_slot(g)
@@ -743,22 +756,118 @@ contains
       end do
       a=(sample(:,2)-sample(:,1))*plan%span_inv(1,axis,t)
       b=(sample(:,3)-sample(:,2))*plan%span_inv(2,axis,t)
-      where((a>0.d0.and.b>0.d0).or.(a<0.d0.and.b<0.d0))
-        slopes=sign(min(abs(a),abs(b)),a)
-      elsewhere
-        slopes=0.d0
-      end where
-      v=v+slopes*plan%displacement(axis,t)
+      v=v+minmod_slope(a,b)*plan%displacement(axis,t)
     end do
     if(v(iw_rho)<=0.d0) v(iw_rho)=center(iw_rho)
     if(v(iw_e)<=0.d0) v(iw_e)=center(iw_e)
+  end subroutine
+
+  pure elemental double precision function minmod_slope(a,b) result(slope)
+    double precision,intent(in) :: a,b
+    slope=0.d0
+    if((a>0.d0.and.b>0.d0).or.(a<0.d0.and.b<0.d0)) slope=sign(min(abs(a),abs(b)),a)
+  end function
+
+  subroutine yy_exchange_samples(send,recv,send_count,recv_count,send_off,recv_off,tag,handles,statuses)
+    double precision,contiguous,intent(in) :: send(:,:)
+    double precision,contiguous,intent(inout) :: recv(:,:)
+    integer,intent(in) :: send_count(:),recv_count(:),send_off(:),recv_off(:),tag
+    integer,intent(out) :: handles(:),statuses(:,:)
+    integer :: p,nh,width
+    width=size(send,1)
+    nh=0
+    do p=1,yy_world_size
+      if(recv_count(p)>0) then
+        nh=nh+1
+        call MPI_IRECV(recv(1,recv_off(p)+1),width*recv_count(p),MPI_DOUBLE_PRECISION, &
+          p-1,tag,MPI_COMM_WORLD,handles(nh),ierrmpi)
+      end if
+      if(send_count(p)>0) then
+        nh=nh+1
+        call MPI_ISEND(send(1,send_off(p)+1),width*send_count(p),MPI_DOUBLE_PRECISION, &
+          p-1,tag,MPI_COMM_WORLD,handles(nh),ierrmpi)
+      end if
+    end do
+    if(nh>0) call MPI_WAITALL(nh,handles,statuses,ierrmpi)
+  end subroutine
+
+  ! Reconstruct only the staged internal energy, using the coarse donor's
+  ! existing physical-coordinate stencil and positivity fallback.
+  double precision function reconstruct_energy(plan,t,idx,w,energy_index) result(value)
+    type(mixed_plan),intent(in) :: plan
+    integer,intent(in) :: t,idx(3),energy_index
+    double precision,intent(in) :: w(ixG^T,nw)
+    double precision :: a,b,center,sample(3)
+    integer :: axis,k,point(3)
+    center=w(idx(1),idx(2),idx(3),energy_index)
+    value=center
+    do axis=1,3
+      if(plan%span_inv(1,axis,t)==0.d0) cycle
+      point=idx
+      point(axis)=plan%stencil_start(axis,t)
+      do k=1,3
+        sample(k)=w(point(1),point(2),point(3),energy_index)
+        point(axis)=point(axis)+1
+      end do
+      a=(sample(2)-sample(1))*plan%span_inv(1,axis,t)
+      b=(sample(3)-sample(2))*plan%span_inv(2,axis,t)
+      value=value+minmod_slope(a,b)*plan%displacement(axis,t)
+    end do
+    if(value<=0.d0) value=center
+  end function
+
+  subroutine exchange_energy(s,plan,energy_index)
+    type(state),intent(inout) :: s(max_blocks)
+    type(mixed_plan),intent(inout) :: plan
+    integer,intent(in) :: energy_index
+    integer :: n,g,t,idx(3),q,offset,last
+    double precision :: value,sample
+    if(.not.allocated(plan%send_energy)) then
+      allocate(plan%send_energy(1,size(plan%send,2)),plan%recv_energy(1,size(plan%recv,2)))
+    end if
+    do n=1,igridstail
+      g=igrids(n)
+      t=plan%first(g)
+      do while(t/=0)
+        idx=int(plan%request(2:4,t))
+        if(plan%request(5,t)>0) then
+          value=reconstruct_energy(plan,t,idx,s(g)%w,energy_index)
+        else
+          value=s(g)%w(idx(1),idx(2),idx(3),energy_index)
+        end if
+        plan%send_energy(1,t)=value
+        t=plan%next(t)
+      end do
+    end do
+    call yy_exchange_samples(plan%send_energy,plan%recv_energy,plan%send_count,plan%recv_count, &
+      plan%send_off,plan%recv_off,27132,plan%handles,plan%statuses)
+    offset=1
+    do t=1,size(plan%receivers,2)
+      g=plan%receivers(1,t)
+      idx=plan%receivers(2:4,t)
+      value=0.d0
+      do q=1,4
+        last=plan%ends(q,t)
+        if(offset==last) then
+          sample=plan%recv_energy(1,plan%slot(offset))
+        else
+          sample=0.d0
+          do n=offset,last
+            sample=sample+plan%volume(n)*plan%recv_energy(1,plan%slot(n))
+          end do
+        end if
+        value=value+plan%weights(q,t)*sample
+        offset=last+1
+      end do
+      s(g)%w(idx(1),idx(2),idx(3),energy_index)=value
+    end do
   end subroutine
 
   subroutine exchange_plan(s,plan,radial_only)
     type(state),target,intent(inout) :: s(max_blocks)
     type(mixed_plan),intent(inout) :: plan
     logical,intent(in) :: radial_only
-    integer :: n,g,t,idx(3),mode,p,nh,tag,ixO^L,i,j,k,iv,iw,q,offset,last,restriction
+    integer :: n,g,t,idx(3),mode,tag,ixO^L,i,j,k,iv,iw,q,offset,last,restriction
     double precision :: value(nw),buf(nw),one_cell(1,1,1,nw),one_point(1,1,1,ndim),before
     before=MPI_WTIME()
     do n=1,igridstail
@@ -790,21 +899,9 @@ contains
 
     seconds(2)=seconds(2)+MPI_WTIME()-before
     before=MPI_WTIME()
-    nh=0
     tag=merge(27133,27132,radial_only)
-    do p=1,yy_world_size
-      if(plan%recv_count(p)>0) then
-        nh=nh+1
-        call MPI_IRECV(plan%recv(1,plan%recv_off(p)+1),nw*plan%recv_count(p),MPI_DOUBLE_PRECISION, &
-          p-1,tag,MPI_COMM_WORLD,plan%handles(nh),ierrmpi)
-      end if
-      if(plan%send_count(p)>0) then
-        nh=nh+1
-        call MPI_ISEND(plan%send(1,plan%send_off(p)+1),nw*plan%send_count(p),MPI_DOUBLE_PRECISION, &
-          p-1,tag,MPI_COMM_WORLD,plan%handles(nh),ierrmpi)
-      end if
-    end do
-    if(nh>0) call MPI_WAITALL(nh,plan%handles,plan%statuses,ierrmpi)
+    call yy_exchange_samples(plan%send,plan%recv,plan%send_count,plan%recv_count, &
+      plan%send_off,plan%recv_off,tag,plan%handles,plan%statuses)
     seconds(3)=seconds(3)+MPI_WTIME()-before
     before=MPI_WTIME()
 

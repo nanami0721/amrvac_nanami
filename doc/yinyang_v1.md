@@ -49,15 +49,16 @@ proper rotation `(x,y,z) -> (-x,z,y)` of the Yin frame.
   stencils use the opposite patch's radial ghost data.
 
 Cost-weighted automatic load balancing, local timesteps, non-experimental CT,
-B0 splitting, particles, multigrid, angular periodicity, partial-state exchange,
+B0 splitting, particles, multigrid, angular periodicity, arbitrary partial-state exchange,
 extra/auxiliary primary state and most additional HD/MHD sources are rejected.
 MHD allows user gravity and local optically thin radiative cooling
 (`mhd_radiative_cooling=T`). For the Iijima LTRAC cutoff and radiative-loss
 correction add `mhd_trac=T, mhd_trac_type=2` in `&mhd_list`.
 The two patches compute the cutoff from the filled MHD state and share the
 peak temperature used to limit it. GLM also supports field-aligned hyperbolic conduction
-(`mhd_hyperbolic_tc=T`, `mhd_hyperbolic_tc_use_perp=F`). The STS conduction
-path and radiative transfer remain disabled. Central gravity has passed the equilibrium validation described below.
+(`mhd_hyperbolic_tc=T`, `mhd_hyperbolic_tc_use_perp=F`). GLM and experimental
+CT support parabolic STS conduction (`mhd_thermal_conduction=T`). Radiative transfer remains disabled.
+Central gravity has passed the equilibrium validation described below.
 User source and boundary callbacks
 must use the appropriate patch frame; no automatic transformation of arbitrary
 user callbacks is possible. Scalar prescribed velocities are likewise local
@@ -106,6 +107,40 @@ checks migration, paired restart and fixed-grid and native spherical controls.
 `tests/yinyang/glm_amr_cross` exercises refinement at the interface, mixed-level
 donor transfer and radial corner closure.
 
+### Parabolic thermal conduction with STS
+
+Set `mhd_thermal_conduction=T` in `&mhd_list` and choose `sts_method=1`
+(RKL2) or `sts_method=2` (Chebyshev) in `&sts_list`. This works with
+GLM and experimental CT on level-one and adaptive meshes, using either
+total energy or `mhd_internal_e=T`. Both patches share the minimum explicit conduction
+timestep, the STS timestep limit and the stage count. A budget of
+`sts_ncycles=1` uses one explicit conduction stage and limits the step
+accordingly. RKL2 uses odd stage counts within the configured budget, so
+an even budget permits at most the preceding odd count.
+For LTRAC with Spitzer conductivity the stage selector uses the current
+clipped cutoff temperature in the conductivity bound, including when the
+face flux is saturated.
+
+The ghost update before the first stage and after each stage exchanges
+the internal-energy component alone. Angular
+ghosts use the existing four-site stencil, limited coarse-donor
+reconstruction and volume-weighted fine-donor restriction. The solver
+keeps physical radial ghosts, including radial-angular corners, fixed
+during STS and resumes the ordinary MHD ghost fill for the fluid update.
+In-patch coarse–fine flux correction still applies. The overset
+interface uses interpolation and does not enforce a common heat flux.
+With CT, the STS ghost update holds both cell-centered and face-centered
+magnetic fields fixed and skips CT radial boundary callbacks. The next
+ordinary fluid ghost update resumes CT synchronization and boundary closure.
+The [STS regression](../tests/yinyang/sts/README.md) compares both methods
+with single-stage evolution, measures the overlap error, and checks AMR restart.
+The [ghost-cell test](../tests/yinyang/sts/energy_exchange/README.md)
+checks the interpolated energy and frozen components directly.
+The [CT evolution test](../tests/yinyang/sts/ct/README.md) compares temperature
+with small explicit steps across the seam and checks restart from a refined mesh.
+The [isolated CT conduction test](../tests/yinyang/sts/ct_invariants/README.md)
+checks the face and centered magnetic fields before and after a conduction step.
+
 ## Experimental CT AMR
 
 Enable the existing `ct_stage_split=T` and `yy_ct_experimental=T` options
@@ -115,6 +150,14 @@ refinement controls. TVDLF and HLL are supported at every level. Classical
 total and internal energy, uniform angular spacing, global unsplit SSPRK3,
 and the radial boundary choices above apply. Blocks need at least twice the
 ghost width on every axis.
+
+Split CT can reuse the cell-centered primitive state from flux preparation when
+applying the update in the same RK substep. The cache holds one block-sized
+array per active block, including ghost cells. A custom `usr_ct_stage` keeps
+the original recomputation path. If a case supplies `usr_set_electric_field`
+or `usr_set_wLR`, set `usr_ct_preserves_cell_state=.true.` in `usr_init`
+only when both hooks leave the input cell state unchanged. Otherwise the
+solver recomputes the primitives before applying the update.
 
 Each patch uses native CT prolongation, restriction and edge reflux. The
 opposite-patch plan checks the proposed ghost face and RK edge donor

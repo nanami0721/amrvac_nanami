@@ -15,3 +15,7 @@ same mesh, adaptive timestep and initial condition. In the first disable both
 `mhd_trac`, and in the third use the supplied parameters. Compare the
 first-step energy in each patch with
 `python3 check_cooling.py IDEAL_DIR COOLING_DIR COUPLED_DIR`.
+
+Adding `mhd_thermal_conduction=T` with Spitzer conductivity also checks the
+first-step explicit diffusion limit against the analytic cold-shell value.
+The check covers both saturated and unsaturated heat flux.

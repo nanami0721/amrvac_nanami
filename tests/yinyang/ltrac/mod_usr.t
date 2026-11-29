@@ -1,5 +1,6 @@
 module mod_usr
   use mod_mhd
+  use mod_thermal_conduction, only: get_tc_dt_mhd
   use mod_physics, only: phys_to_conserved
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   implicit none
@@ -47,8 +48,24 @@ contains
     double precision,intent(in) :: qt,x(ixI^S,ndim)
     double precision,intent(inout) :: w(ixI^S,nw)
     double precision :: expected,cutoff,r
+    double precision :: gas(ixI^S),measured,analytic
     integer :: i,j,k
     if(.not.mhd_trac) return
+    ! Independent radial stability limit in a cold block adjacent to the jump.
+    ! These cells initially have rho=1 and Br=1e-3, and the wider cold-side
+    ! cutoff sets the shortest Spitzer conduction timestep.
+    if(mhd_thermal_conduction.and.it==0.and.level==1.and.x(ixOmax1,ixOmin2,ixOmin3,1)<1.5d0) then
+      if(.not.tc_fl%tc_constant) then
+        call eos%get_Rfactor(w,x,ixI^L,ixO^L,gas)
+        analytic=minval(block%ds(ixO^S,1)**2*gas(ixO^S) / &
+          ((eos%gamma-1.d0)*tc_fl%tc_k_para*block%wextra(ixO^S,iw_tcoff)**2.5d0))/3.d0
+        ! The existing diffusivity bound normalizes Br with |B|+smalldouble
+        ! and adds smalldouble to its inverse timescale.
+        analytic=1.d0/((1.d-3/(1.d-3+smalldouble))**2/analytic+3.d0*smalldouble)
+        measured=get_tc_dt_mhd(w,ixI^L,ixO^L,dxlevel(1),dxlevel(2),dxlevel(3),x,tc_fl)
+        if(abs(measured/analytic-1.d0)>1.d-10) call mpistop('incorrect enhanced conductivity in STS timestep')
+      end if
+    end if
     do k=ixOmin3,ixOmax3
       do j=ixOmin2,ixOmax2
         do i=ixOmin1,ixOmax1

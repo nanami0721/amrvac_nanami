@@ -10,7 +10,7 @@ module mod_yinyang
   use, intrinsic :: iso_fortran_env, only: int64
   {^IFTHREED
   use mod_yinyang_glm_amr, only: radial_edge, leaf_directory, build_directory, find_leaf, covering_leaf, &
-    domain_cells, key_level, key_index, key_rank, key_grid, check_level_pair
+    domain_cells, key_level, key_index, key_rank, key_grid, check_level_pair, yy_exchange_samples
   }
   use mod_yinyang_glm_amr, only: yy_glm_invalidate,yy_glm_report,yy_basis=>yy_glm_basis
   use mod_physics, only: phys_to_primitive, phys_to_conserved, physics_type, &
@@ -63,12 +63,15 @@ module mod_yinyang
   }
   integer(kind=8) :: epoch=-1_8
   integer :: nr=0, ns=0, nt=0, raw_nr=0
-  integer(kind=8) :: exchange_calls=0_8
+  integer(kind=8) :: exchange_calls=0_8,energy_calls=0_8
   integer, allocatable :: rec(:,:), slot(:,:), request(:,:), sc(:),rc(:),sd(:),rd(:)
   integer, allocatable :: handles(:), statuses(:,:)
   integer, allocatable :: shead(:),snext(:),rhead(:),rnext(:)
   double precision, allocatable :: weights(:,:), rbasis(:,:,:), sbasis(:,:,:)
   double precision, allocatable :: sendbuf(:,:), recvbuf(:,:), scratch(:^D&,:)
+  {^IFTHREED
+  double precision,allocatable :: send_energy(:,:),recv_energy(:,:)
+  }
   double precision :: pack_seconds=0.d0, wait_seconds=0.d0, unpack_seconds=0.d0, build_seconds=0.d0
 contains
   ! Build an explicitly owned table from the real fixed-grid AMRVAC layout.
@@ -1427,15 +1430,15 @@ contains
 
   subroutine yy_report()
     double precision :: local(4),maximum(4),average(4)
-    integer(kind=8) :: samples(2),totals(2),calls_min,calls_max
+    integer(kind=8) :: samples(2),totals(2),calls_min(2),calls_max(2)
     if(.not.yinyang_enabled) return
     local=[build_seconds,pack_seconds,wait_seconds,unpack_seconds]
     call MPI_REDUCE(local,maximum,4,MPI_DOUBLE_PRECISION,MPI_MAX,0,MPI_COMM_WORLD,ierrmpi)
     call MPI_REDUCE(local,average,4,MPI_DOUBLE_PRECISION,MPI_SUM,0,MPI_COMM_WORLD,ierrmpi)
     samples=[int(raw_nr,8),int(nr,8)]
     call MPI_REDUCE(samples,totals,2,MPI_INTEGER8,MPI_SUM,0,MPI_COMM_WORLD,ierrmpi)
-    call MPI_REDUCE(exchange_calls,calls_min,1,MPI_INTEGER8,MPI_MIN,0,MPI_COMM_WORLD,ierrmpi)
-    call MPI_REDUCE(exchange_calls,calls_max,1,MPI_INTEGER8,MPI_MAX,0,MPI_COMM_WORLD,ierrmpi)
+    call MPI_REDUCE([exchange_calls,energy_calls],calls_min,2,MPI_INTEGER8,MPI_MIN,0,MPI_COMM_WORLD,ierrmpi)
+    call MPI_REDUCE([exchange_calls,energy_calls],calls_max,2,MPI_INTEGER8,MPI_MAX,0,MPI_COMM_WORLD,ierrmpi)
     if(yy_world_rank==0) then
       if(refine_max_level>1) write(*,'(a)') 'Yin-Yang level-one exchange statistics'
       average=average/yy_world_size
@@ -1443,7 +1446,9 @@ contains
       write(*,'(a,4es14.6)') 'Yin-Yang mean-rank build / pack / exchange / unpack seconds: ',average
       write(*,'(a,2i14)') 'Yin-Yang donor samples raw / unique per exchange: ',totals
       write(*,'(a,2i14)') 'Yin-Yang payload bytes raw / unique per exchange: ',totals*int(nw,8)*8_8
-      write(*,'(a,2i14)') 'Yin-Yang exchange calls min / max: ',calls_min,calls_max
+      write(*,'(a,2i14)') 'Yin-Yang exchange calls min / max: ',calls_min(1),calls_max(1)
+      if(calls_max(2)>0_8) write(*,'(a,2i14)') 'Yin-Yang level-one STS energy exchanges min / max: ', &
+        calls_min(2),calls_max(2)
     end if
     if(refine_max_level>1) call yy_glm_report()
   end subroutine
@@ -1615,6 +1620,7 @@ contains
     integer,allocatable :: counts(:),displs(:),local(:,:),allblocks(:,:),owners(:,:,:,:),ids(:,:,:,:)
     integer,allocatable :: outreq(:,:),cursor(:),sc4(:),rc4(:),sd4(:),rd4(:)
     double precision :: v(3),theta,phi,aa,bb,wa,wb,dteta,dphi,mat(3,3)
+    if(allocated(send_energy)) deallocate(send_energy,recv_energy)
     if(allocated(rec)) then
       deallocate(rec,slot,request,sc,rc,sd,rd,handles,statuses,weights,rbasis,sbasis,sendbuf,recvbuf,scratch,shead,snext,rhead,rnext)
     end if
@@ -1733,17 +1739,31 @@ contains
     }
   end subroutine
 
-  subroutine yy_exchange(s,nwstart,nwbc)
+  subroutine yy_exchange(s,nwstart,nwbc,sts_energy)
     type(state),target,intent(inout) :: s(max_blocks)
     integer,intent(in) :: nwstart,nwbc
+    logical,optional,intent(in) :: sts_energy
     {^IFTHREED
-    integer :: n,g,t,i,j,k,q,iv,iw,p,nh,side,axis,ixO^L,lo(3),hi(3),angular_lo(2),angular_hi(2)
+    integer :: n,g,t,i,j,k,q,iv,iw,side,axis,ixO^L,lo(3),hi(3),angular_lo(2),angular_hi(2)
     double precision :: v(3),val(nw),t0
-    if(nwstart/=1.or.nwbc/=nw) call mpistop('yinyang partial-state exchange unsupported')
+    logical :: energy_only
+    energy_only=.false.
+    if(present(sts_energy)) energy_only=sts_energy
+    if(energy_only) then
+      if(physics_type/='mhd'.or.stagger_grid.or.nwstart/=iw_e.or.nwbc/=1) &
+        call mpistop('Yin-Yang STS ghost exchange requires a cell-centered internal-energy stage')
+    else if(nwstart/=1.or.nwbc/=nw) then
+      call mpistop('yinyang partial-state exchange unsupported')
+    end if
     if(epoch==-1_8.or.(refine_max_level==1.and.epoch/=particle_mesh_epoch)) then
       t0=MPI_WTIME()
       call yy_build(s)
       build_seconds=build_seconds+MPI_WTIME()-t0
+    end if
+    if(energy_only) then
+      energy_calls=energy_calls+1_8
+      call yy_exchange_energy(s,nwstart)
+      return
     end if
     exchange_calls=exchange_calls+1_8
     t0=MPI_WTIME()
@@ -1769,18 +1789,8 @@ contains
       end do
     end do
     pack_seconds=pack_seconds+MPI_WTIME()-t0
-    nh=0;t0=MPI_WTIME()
-    do p=1,yy_world_size
-      if(sc(p)>0) then
-        nh=nh+1
-        call MPI_IRECV(recvbuf(1,sd(p)+1),nw*sc(p),MPI_DOUBLE_PRECISION,p-1,27131,MPI_COMM_WORLD,handles(nh),ierrmpi)
-      end if
-      if(rc(p)>0) then
-        nh=nh+1
-        call MPI_ISEND(sendbuf(1,rd(p)+1),nw*rc(p),MPI_DOUBLE_PRECISION,p-1,27131,MPI_COMM_WORLD,handles(nh),ierrmpi)
-      end if
-    end do
-    if(nh>0) call MPI_WAITALL(nh,handles,statuses,ierrmpi)
+    t0=MPI_WTIME()
+    call yy_exchange_samples(sendbuf,recvbuf,rc,sc,rd,sd,27131,handles,statuses)
     wait_seconds=wait_seconds+MPI_WTIME()-t0
     t0=MPI_WTIME()
     do n=1,igridstail
@@ -1826,4 +1836,37 @@ contains
     unpack_seconds=unpack_seconds+MPI_WTIME()-t0
     }
   end subroutine
+  {^IFTHREED
+  subroutine yy_exchange_energy(s,energy_index)
+    type(state),intent(inout) :: s(max_blocks)
+    integer,intent(in) :: energy_index
+    integer :: n,g,t,i,j,k,q,radial_offset,global_i
+    double precision :: value
+    if(.not.allocated(send_energy)) allocate(send_energy(1,ns),recv_energy(1,nr))
+    do t=1,ns
+      g=request(1,t)
+      i=request(2,t);j=request(3,t);k=request(4,t)
+      send_energy(1,t)=s(g)%w(i,j,k,energy_index)
+    end do
+    call yy_exchange_samples(send_energy,recv_energy,rc,sc,rd,sd,27131,handles,statuses)
+    do n=1,igridstail
+      g=igrids(n)
+      t=rhead(g)
+      radial_offset=(node(pig1_,g)-1)*block_nx1-ixMlo1
+      do while(t/=0)
+        i=rec(2,t)
+        global_i=radial_offset+i
+        ! Keep physical radial ghosts frozen, including angular seam corners.
+        if(global_i>=0.and.global_i<domain_nx1) then
+          value=0.d0
+          do q=1,4
+            value=value+weights(q,t)*recv_energy(1,slot(q,t))
+          end do
+          s(g)%w(i,rec(3,t),rec(4,t),energy_index)=value
+        end if
+        t=rnext(t)
+      end do
+    end do
+  end subroutine
+  }
 end module mod_yinyang

@@ -25,6 +25,7 @@ module mod_basic_types
   type ct_stage_flux
     double precision, allocatable :: face(:^D&,:,:)
     double precision, allocatable :: edge(:^D&,:)
+    double precision, allocatable :: primitive(:^D&,:)
   end type ct_stage_flux
   integer, parameter :: ct_stage_full=0, ct_stage_prepare=1, ct_stage_apply=2
 

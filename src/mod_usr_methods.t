@@ -104,6 +104,8 @@ module mod_usr_methods
 
   ! allow user to change inductive electric field, especially for boundary driven applications
   procedure(set_electric_field), pointer :: usr_set_electric_field => null()
+  !> Set in usr_init when set_electric_field and set_wLR leave input cell states unchanged.
+  logical :: usr_ct_preserves_cell_state = .false.
 
   ! allow user to specify variables at physical boundaries
   procedure(set_wLR), pointer :: usr_set_wLR => null()

@@ -24,6 +24,7 @@ contains
     usr_init_one_grid=>initial
     usr_special_bc=>inner
     usr_set_electric_field=>boundary_emf
+    usr_ct_preserves_cell_state=.true.
     usr_gravity=>gravity
     usr_process_global=>check
     usr_process_adv_global=>advanced
