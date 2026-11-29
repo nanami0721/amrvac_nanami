@@ -8583,6 +8583,7 @@ contains
 
   subroutine mhd_get_ct_edges_hll(ixI^L,ixO^L,qt,qdt,wp,fC,fE,sCT,s,vcts)
     use mod_global_parameters
+    use mod_limiter, only: limiter_minmod
     use mod_usr_methods
     use mod_constrained_transport
 
@@ -8646,28 +8647,36 @@ contains
       jxC^L=ixC^L+kr(idim1,^D);
       ixCp^L=ixC^L+kr(idim2,^D);
 
-      ! Reconstruct transverse transport velocities
-      call reconstruct(ixI^L,ixC^L,idim2,vbarC(ixI^S,idim1,1),&
-               vtilL(ixI^S,2),vtilR(ixI^S,2))
-
-      call reconstruct(ixI^L,ixC^L,idim1,vbarC(ixI^S,idim2,2),&
-               vtilL(ixI^S,1),vtilR(ixI^S,1))
-
-      ! Reconstruct magnetic fields
-      ! Eventhough the arrays are larger, reconstruct works with
-      ! the limits ixG.
-      if(B0field) then
-        bfacetot(ixI^S,idim1)=bfacesCT(ixI^S,idim1)+block%B0(ixI^S,idim1,idim1)
-        bfacetot(ixI^S,idim2)=bfacesCT(ixI^S,idim2)+block%B0(ixI^S,idim2,idim2)
+      if(type_limiter(block%level)==limiter_minmod.and..not.B0field) then
+        call reconstruct_edge_pair(ixI^L,ixC^L,idim2,vbarC(ixI^S,idim1,1),bfacesCT(ixI^S,idim1), &
+          vtilL(ixI^S,2),vtilR(ixI^S,2),btilL(ixI^S,idim1),btilR(ixI^S,idim1))
+        call reconstruct_edge_pair(ixI^L,ixC^L,idim1,vbarC(ixI^S,idim2,2),bfacesCT(ixI^S,idim2), &
+          vtilL(ixI^S,1),vtilR(ixI^S,1),btilL(ixI^S,idim2),btilR(ixI^S,idim2))
       else
-        bfacetot(ixI^S,idim1)=bfacesCT(ixI^S,idim1)
-        bfacetot(ixI^S,idim2)=bfacesCT(ixI^S,idim2)
-      end if
-      call reconstruct(ixI^L,ixC^L,idim2,bfacetot(ixI^S,idim1),&
-               btilL(ixI^S,idim1),btilR(ixI^S,idim1))
+        ! Reconstruct transverse transport velocities
+        call reconstruct(ixI^L,ixC^L,idim2,vbarC(ixI^S,idim1,1),&
+                 vtilL(ixI^S,2),vtilR(ixI^S,2))
 
-      call reconstruct(ixI^L,ixC^L,idim1,bfacetot(ixI^S,idim2),&
-               btilL(ixI^S,idim2),btilR(ixI^S,idim2))
+        call reconstruct(ixI^L,ixC^L,idim1,vbarC(ixI^S,idim2,2),&
+                 vtilL(ixI^S,1),vtilR(ixI^S,1))
+
+        ! Reconstruct magnetic fields
+        ! Eventhough the arrays are larger, reconstruct works with
+        ! the limits ixG.
+        if(B0field) then
+          bfacetot(ixI^S,idim1)=bfacesCT(ixI^S,idim1)+block%B0(ixI^S,idim1,idim1)
+          bfacetot(ixI^S,idim2)=bfacesCT(ixI^S,idim2)+block%B0(ixI^S,idim2,idim2)
+        else
+          bfacetot(ixI^S,idim1)=bfacesCT(ixI^S,idim1)
+          bfacetot(ixI^S,idim2)=bfacesCT(ixI^S,idim2)
+        end if
+        call reconstruct(ixI^L,ixC^L,idim2,bfacetot(ixI^S,idim1),&
+                 btilL(ixI^S,idim1),btilR(ixI^S,idim1))
+
+        call reconstruct(ixI^L,ixC^L,idim1,bfacetot(ixI^S,idim2),&
+                 btilL(ixI^S,idim2),btilR(ixI^S,idim2))
+
+      end if
 
       ! Take the maximum characteristic
 
@@ -8709,6 +8718,38 @@ contains
 
     end associate
   end subroutine mhd_get_ct_edges_hll
+
+  ! Both inputs are reconstructed on the same stencil. The staggered field
+  ! section retains its strides because its parent includes extra face planes.
+  subroutine reconstruct_edge_pair(ixI^L,ixC^L,dir,v,b,vl,vr,bl,br)
+    use mod_global_parameters, only: kr,half,one,zero
+    integer,intent(in) :: ixI^L,ixC^L,dir
+    double precision,intent(in) :: v(ixI^S),b({ixImin^D:|,})
+    double precision,intent(out) :: vl(ixI^S),vr(ixI^S),bl(ixI^S),br(ixI^S)
+    integer :: ix^D,h^D
+    double precision :: left,mid,right
+    h^D=kr(dir,^D);
+    {do ix^DB=ixCmin^DB,ixCmax^DB\}
+      left=v(ix^D)-v(ix^D-h^D)
+      mid=v(ix^D+h^D)-v(ix^D)
+      right=v(ix^D+2*h^D)-v(ix^D+h^D)
+      vl(ix^D)=v(ix^D)+half*edge_minmod(mid,left)
+      vr(ix^D)=v(ix^D+h^D)-half*edge_minmod(right,mid)
+      left=b(ix^D)-b(ix^D-h^D)
+      mid=b(ix^D+h^D)-b(ix^D)
+      right=b(ix^D+2*h^D)-b(ix^D+h^D)
+      bl(ix^D)=b(ix^D)+half*edge_minmod(mid,left)
+      br(ix^D)=b(ix^D+h^D)-half*edge_minmod(right,mid)
+    {end do\}
+  contains
+    pure double precision function edge_minmod(forward,backward)
+      double precision,intent(in) :: forward,backward
+      double precision :: sgn
+      sgn=sign(one,forward)
+      edge_minmod=sgn*max(zero,min(abs(forward),sgn*backward))
+    end function
+  end subroutine reconstruct_edge_pair
+
 
   subroutine mhd_apply_ct_edges_hll(ixI^L,ixO^L,fE,s)
     use mod_global_parameters
