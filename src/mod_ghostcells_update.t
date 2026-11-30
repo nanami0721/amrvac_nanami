@@ -393,7 +393,7 @@ contains
   end subroutine get_bc_comm_type
 
   !> do update ghost cells of all blocks including physical boundaries
-  subroutine getbc(time,qdt,psb,nwstart,nwbc,yy_sts_energy)
+  subroutine getbc(time,qdt,psb,nwstart,nwbc)
     use mod_global_parameters
     use mod_physics
     use mod_usr_methods, only: usr_prepare_boundary
@@ -401,15 +401,11 @@ contains
     use mod_boundary_conditions, only: getintbc, bc_phys
     use mod_comm_lib, only: mpistop
     use mod_timing, only: timer_open, timer_close
-    use mod_yinyang, only: yy_exchange,yy_ct_radial_cells,yy_runtime_ct_ghosts,yy_refresh_glm_mode
-    use mod_yinyang_glm_amr, only: yy_glm_exchange
 
     double precision, intent(in)      :: time, qdt
     type(state), target               :: psb(max_blocks)
     integer, intent(in)               :: nwstart ! Fill from nwstart
     integer, intent(in)               :: nwbc    ! Number of variables to fill
-
-    logical, optional, intent(in)     :: yy_sts_energy ! e_ holds internal energy during MHD conduction
 
     double precision :: tbc(3)
     integer :: nwhead, nwtail
@@ -421,39 +417,14 @@ contains
     ! shapes of reshape
     integer, dimension(1) :: shapes
     type(wbuffer) :: pwbuf(npwbuf)
-    logical :: mixed_glm, sts_energy
-    ! Only remote siblings use these slots; restriction shares the MPI request list.
-    type sibling_receive
-      integer :: grid, dir^D
-      double precision, allocatable :: values(:^D&,:)
-    end type
-    type(sibling_receive), allocatable, save :: sibling_recv(:)
-    integer :: nsibling, slot, ixR^L
 
     call timer_open(tbc)
-    call yy_refresh_glm_mode(mixed_glm)
-    sts_energy=.false.
-    if(yinyang_enabled.and.present(yy_sts_energy)) sts_energy=yy_sts_energy
-    if(sts_energy) then
-      if(physics_type/='mhd'.or.stagger_grid.or.nwstart/=iw_e.or.nwbc/=1.or. &
-         bcphys.or.coarsenprimitive.or.prolongprimitive) &
-        call mpistop('Yin-Yang STS ghost exchange requires a cell-centered internal-energy stage')
-    else if(yinyang_enabled.and.(nwstart/=1.or.nwbc/=nw)) then
-      call mpistop('yinyang partial-state exchange unsupported')
-    end if
 
-    if(ghostcell_sibling_recv_buffer) then
-      if(allocated(sibling_recv)) then
-        if(size(sibling_recv)/=nrecv_bc_srl) deallocate(sibling_recv)
-      end if
-      if(.not.allocated(sibling_recv)) allocate(sibling_recv(nrecv_bc_srl))
-    end if
-    nsibling=0
     nwhead=nwstart
     nwtail=nwstart+nwbc-1
 
     ! fill internal physical boundary
-    if (internalboundary.and..not.sts_energy) then
+    if (internalboundary) then 
        call getintbc(time,qdt,ixG^LL)
     end if
 
@@ -521,12 +492,6 @@ contains
 
     call waitall_limited(irecv_c,recvrequest_c_sr,recvstatus_c_sr)
     call waitall_pending(isend_c,flushed_send_c,sendrequest_c_sr,sendstatus_c_sr)
-    do slot=1,nsibling
-      associate(msg=>sibling_recv(slot))
-        ixR^L=ixR_srl_^L(msg%dir^D);
-        psb(msg%grid)%w(ixR^S,nwhead:nwtail)=msg%values(:^D&,1:nwbc)
-      end associate
-    end do
     if(stagger_grid) then
       call waitall_limited(nrecv_bc_srl,recvrequest_srl,recvstatus_srl)
       call waitall_pending(nsend_bc_srl,flushed_send_srl,sendrequest_srl,sendstatus_srl)
@@ -632,12 +597,8 @@ contains
     end do
     !$OMP END PARALLEL DO
 
-    ! Mixed-level radial corners follow the receiving block's physical BC.
-    ! Supply its angular ghosts inside the radial domain before that BC runs.
-    if(mixed_glm.and..not.sts_energy) call yy_glm_exchange(psb,.false.)
-
     ! fill physical boundary ghost cells after internal ghost-cell values exchange
-    if(bcphys.and..not.yy_ct_experimental) then
+    if(bcphys) then
       if(associated(usr_prepare_boundary)) then
         call usr_prepare_boundary(time, qdt)
       endif
@@ -649,38 +610,14 @@ contains
       !$OMP END PARALLEL DO
     end if
 
-    ! Radial divB closure differentiates across angular patch boundaries. Fill
-    ! those donors first; the final exchange below then propagates the corrected
-    ! radial ghosts to the other patch's radial/angular corners.
-    if(bcphys.and.yy_radial_boundary_adjust.and..not.yy_ct_experimental.and..not.mixed_glm) &
-      call yy_exchange(psb,nwstart,nwbc)
-
      ! modify normal component of magnetic field to fix divB=0 
-    if(bcphys.and.associated(phys_boundary_adjust).and..not.yy_ct_experimental) then
+    if(bcphys.and.associated(phys_boundary_adjust)) then
       !$OMP PARALLEL DO SCHEDULE(dynamic) PRIVATE(igrid)
       do iigrid=1,igridstail; igrid=igrids(iigrid);
         if(.not.phyboundblock(igrid)) cycle
         call phys_boundary_adjust(igrid,psb)
       end do
       !$OMP END PARALLEL DO
-    end if
-
-    if(sts_energy) then
-      ! Conduction keeps the physical boundary and the cell/face magnetic field
-      ! from the preceding fluid stage. Only the interior scalar ghosts evolve.
-      if(mixed_glm) then
-        call yy_glm_exchange(psb,.false.,energy_index=nwstart)
-      else
-        call yy_exchange(psb,nwstart,nwbc,sts_energy=.true.)
-      end if
-    else
-      if(yy_ct_experimental) call yy_ct_radial_cells(psb,time,qdt)
-      if(mixed_glm) then
-        if(.not.yy_ct_experimental) call yy_glm_exchange(psb,.true.)
-      else if(yinyang_enabled) then
-        call yy_exchange(psb,nwstart,nwbc)
-      end if
-      if(yy_ct_experimental) call yy_runtime_ct_ghosts(psb,sibling_faces_filled=.true.)
     end if
 
     ! EoS work in the boundary conditions and level-jump conversions is counted under the EoS
@@ -768,7 +705,6 @@ contains
         block=>psb(igrid)
         ^D&dxlevel(^D)=rnode(rpdx^D_,igrid);
         do idims=1,ndim
-          if(yinyang_enabled.and.idims>1) cycle
           ! to avoid using as yet unknown corner info in more than 1D, we
           ! fill only interior mesh ranges of the ghost cell ranges at first,
           ! and progressively enlarge the ranges to include corners later
@@ -783,9 +719,6 @@ contains
            kmax3=merge(1, 0, idims .lt. 3 .and. neighbor_type(0,0, 1,igrid)==1)}
           ixBmin^D=ixGlo^D+kmin^D*nghostcells;
           ixBmax^D=ixGhi^D-kmax^D*nghostcells;
-          if(mixed_glm) then
-            ixB^L=ixG^LL;
-          end if
           do iside=1,2
             i^D=kr(^D,idims)*(2*iside-3);
             if (aperiodB(idims)) then 
@@ -830,32 +763,14 @@ contains
       subroutine bc_recv_srl(igrid,i^D)
         integer, intent(in) :: igrid,i^D
 
-        integer :: ipe_neighbor, ixR^L, extents(ndim+1)
+        integer :: ipe_neighbor
 
         ipe_neighbor=neighbor(2,i^D,igrid)
         if (ipe_neighbor/=mype) then
            irecv_c=irecv_c+1
            itag=(3**^ND+4**^ND)*(igrid-1)+{(i^D+1)*3**(^D-1)+}
-           if(ghostcell_sibling_recv_buffer) then
-             nsibling=nsibling+1
-             associate(msg=>sibling_recv(nsibling))
-               msg%grid=igrid
-               ^D&msg%dir^D=i^D;
-               ixR^L=ixR_srl_^L(i^D);
-               ^D&extents(^D)=ixRmax^D-ixRmin^D+1;
-               extents(ndim+1)=nwbc
-               if(allocated(msg%values)) then
-                 extents(ndim+1)=max(nwbc,size(msg%values,ndim+1))
-                 if(any(shape(msg%values)/=extents)) deallocate(msg%values)
-               end if
-               if(.not.allocated(msg%values)) allocate(msg%values(ixR^S,extents(ndim+1)))
-               call MPI_IRECV(msg%values,product(extents(1:ndim))*nwbc,MPI_DOUBLE_PRECISION, &
-                              ipe_neighbor,itag,icomm,recvrequest_c_sr(irecv_c),ierrmpi)
-             end associate
-           else
-             call MPI_IRECV(psb(igrid)%w,1,type_recv_srl(i^D), &
-                            ipe_neighbor,itag,icomm,recvrequest_c_sr(irecv_c),ierrmpi)
-           end if
+           call MPI_IRECV(psb(igrid)%w,1,type_recv_srl(i^D), &
+                          ipe_neighbor,itag,icomm,recvrequest_c_sr(irecv_c),ierrmpi)
            if(stagger_grid) then
              irecv_srl=irecv_srl+1
              call MPI_IRECV(recvbuffer_srl(ibuf_recv_srl),sizes_srl_recv_total(i^D),MPI_DOUBLE_PRECISION, &
@@ -1628,18 +1543,7 @@ contains
         !!double precision :: local_invdxCo^D
         double precision :: signedfactorhalf^D
         integer :: ixCo^D, jxCo^D, hxCo^D, ixFi^D, ix^D, iw, idims, nwmin,nwmax
-        integer :: coarse_index(ndim),slope_lo(ndim),slope_hi(ndim)
-
-        if(sts_energy) then
-          ! The in-patch exchange supplies no temporary coarse energy outside
-          ! the patch. Avoid stale coarse boundary values in transverse slopes.
-          do idims=1,ndim
-            slope_lo(idims)=-huge(1)
-            slope_hi(idims)=huge(1)
-          end do
-          {if(ps(igrid)%is_physical_boundary(2*^D-1)) slope_lo(^D)=ixCoMmin^D+1
-           if(ps(igrid)%is_physical_boundary(2*^D)) slope_hi(^D)=ixCoMmax^D-1\}
-        end if
+        !integer :: ixshift^D, icase
 
         !icase=mod(nghostcells,2)
 
@@ -1725,16 +1629,7 @@ contains
              !      /sum(block%dvolume(ix^D:ix^D+1^D%ixFi^DD))) \}
            end if
 
-           if(sts_energy) then
-             {^D&coarse_index(^D)=ixCo^D\}
-           end if
            do idims=1,ndim
-              if(sts_energy) then
-                if(coarse_index(idims)<slope_lo(idims).or.coarse_index(idims)>slope_hi(idims)) then
-                  slope(nwmin:nwmax,idims)=0.d0
-                  cycle
-                end if
-              end if
               hxCo^D=ixCo^D-kr(^D,idims)\
               jxCo^D=ixCo^D+kr(^D,idims)\
 

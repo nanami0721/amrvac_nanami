@@ -105,23 +105,14 @@ contains
     use mod_ghostcells_update
   
     logical :: active
-    integer :: local_recalculation, any_recalculation
   
     if(associated(usr_improve_initial_condition)) then
       call usr_improve_initial_condition
     else if(stagger_grid) then
-      if(associated(usr_init_vector_potential).and.ndim==3) then
-        local_recalculation=merge(1,0,levmax>levmin)
-        any_recalculation=local_recalculation
-        if(yinyang_enabled) then
-          ! recalculateB ends with getbc, which couples both patches.
-          call MPI_ALLREDUCE(local_recalculation,any_recalculation,1,MPI_INTEGER,MPI_MAX,MPI_COMM_WORLD,ierrmpi)
-        end if
-        if(local_recalculation/=0) then
-          call recalculateB
-        else if(any_recalculation/=0) then
-          call getbc(global_time,0.d0,ps,iwstart,nwgc)
-        end if
+      if(associated(usr_init_vector_potential)) then
+        ! re-calculate magnetic field from the vector potential in a 
+        ! completely divergency free way for AMR mesh in 3D
+        if(levmax>levmin.and.ndim==3) call recalculateB
       end if
       if(slab_uniform.and.associated(phys_clean_divb)) then
         ! Project out the divB using multigrid poisson solver 

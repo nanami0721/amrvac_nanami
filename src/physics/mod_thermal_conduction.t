@@ -265,7 +265,6 @@ contains
     double precision :: ne(ixI^S), nH_arr(ixI^S), Rf(ixI^S)
     double precision :: tmp(ixO^S),hfs(ixO^S),blocal(1:ndir),Bmag
     double precision :: dtdiff_tcond,maxtmp2
-    logical :: yy_ltrac
     integer          :: idims,ix^D
 
 
@@ -295,8 +294,7 @@ contains
     end if
     call fl%get_rho(w,x,ixI^L,ixO^L,rho)
     ! Electron density is used only by the non-constant saturation correction.
-    yy_ltrac=yinyang_enabled.and.phys_trac.and.phys_trac_type==2
-    if(.not.fl%tc_constant .and. fl%tc_saturate.and..not.yy_ltrac) then
+    if(.not.fl%tc_constant .and. fl%tc_saturate) then
       call fl%get_ne_nH(ixI^L, ixO^L, w, x, ne, nH_arr)
     end if
     ! the diffusivity is kappa/(rho c_v) with c_v = R/(gamma-1): weight rho by R
@@ -309,12 +307,7 @@ contains
     if(fl%tc_constant) then
       tmp(ixO^S)=fl%tc_k_para
     else
-      if(yy_ltrac) then
-        ! Bound the actual broadened conductivity. Face flux saturation can
-        ! only reduce its magnitude, so use the unsaturated coefficient here.
-        tmp(ixO^S)=max(Te(ixO^S),block%wextra(ixO^S,fl%Tcoff_))
-        tmp(ixO^S)=fl%tc_k_para*tmp(ixO^S)**2*sqrt(tmp(ixO^S))
-      else if(fl%tc_saturate) then
+      if(fl%tc_saturate) then
         ! Kannan 2016 MN 458, 410
         ! l_mfpe = 3^1.5*kB^2/(4*sqrt(pi)*e^4*lnLambda) * T^2/n_e
         if(SI_unit) then

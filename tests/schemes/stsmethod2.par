@@ -1,7 +1,0 @@
- &filelist
-        base_filename  = '_stsmethod2'
- /
-
- &sts_list
-        sts_method = 2
- /

@@ -1,6 +1,5 @@
 !> Module for reading input and writing output
 module mod_input_output
-  use mod_yinyang, only: yy_checkpoint, yy_checkpoint_begin, yy_ct_face_moments
   use mod_comm_lib, only: mpistop
   use mod_basic_types, only: name_len
 
@@ -261,7 +260,7 @@ contains
 
     namelist /methodlist/ time_stepper, time_integrator, &
          source_split_usr, typesourcesplit, local_timestep, &
-         dimsplit, typedimsplit, flux_scheme, limit_on_wold, ct_stage_split, yy_ct_experimental, yy_ct_face_moments, &
+         dimsplit, typedimsplit, flux_scheme, limit_on_wold, &
          limiter, gradient_limiter, cada3_radius, &
          loglimit, typeboundspeed, H_correction, &
          typetvd, typeentropy, entropycoef, typeaverage, &
@@ -273,7 +272,7 @@ contains
          small_temperature, small_pressure, small_density, &
          small_values_method, small_values_daverage, fix_small_values, check_small_values, &
          trace_small_values, small_values_fix_iw, minfip, maxfip, &
-         ghostcell_comm_batched, ghostcell_comm_batch_size, ghostcell_sibling_recv_buffer
+         ghostcell_comm_batched, ghostcell_comm_batch_size
 
     namelist /boundlist/ nghostcells,ghost_copy,&
          internalboundary, typeboundary_^L, save_physical_boundary
@@ -297,6 +296,7 @@ contains
           radiation_transfer,ray_method,dat_resolution_mode,emission_model,&
           instrument_postprocess,&
           radio_frequency,radio_beam_fwhm,radio_beam_pixel_size,&
+          radsyn_read_mode,radsyn_work_memory_mb,&
           radsyn_pixel_batch,radsyn_segment_batch_factor,radsyn_segment_memory_mb,&
           radsyn_segment_comm_factor,&
           radsyn_verbose,&
@@ -498,9 +498,6 @@ contains
     time_stepper    = 'twostep'
     time_integrator = 'default'
     limit_on_wold   = .false.
-    ct_stage_split = .false.
-    yy_ct_experimental = .false.
-    yy_ct_face_moments = .false.
     ! default PC or explicit midpoint, hence alfa=0.5
     rk2_alfa        = half 
     ! default IMEX-RK22Ln hence lambda = 1 - 1/sqrt(2)
@@ -648,13 +645,6 @@ contains
     end do
 
     base_filename = basename_full
-    if(yinyang_enabled) then
-      if(yy_patch==0) then
-        base_filename=trim(base_filename)//'_yin'
-      else
-        base_filename=trim(base_filename)//'_yang'
-      end if
-    end if
 
     ! Check whether output directory is writable
     if(mype==0) then
@@ -674,15 +664,6 @@ contains
     if(restart_from_file_arg /= undefined) &
       restart_from_file=restart_from_file_arg
 
-    if(yinyang_enabled.and.restart_from_file/=undefined) then
-      my_unit=index(restart_from_file,'{patch}')
-      if(my_unit==0) call mpistop('yinyang restart requires {patch} in filename')
-      if(yy_patch==0) then
-        restart_from_file=restart_from_file(:my_unit-1)//'yin'//trim(restart_from_file(my_unit+7:))
-      else
-        restart_from_file=restart_from_file(:my_unit-1)//'yang'//trim(restart_from_file(my_unit+7:))
-      end if
-    end if
     ! Root process will search snapshot
     if (mype == 0) then
       if(restart_from_file == undefined) then
@@ -1274,7 +1255,7 @@ contains
       slab_uniform=.false.
     end if
 
-    if(coordinate==spherical.or.coordinate==yinyang) then
+    if(coordinate==spherical) then
       if(dimsplit) then
         if(mype==0)print *,'Warning: spherical symmetry needs dimsplit=F, resetting'
         dimsplit=.false.
@@ -1579,7 +1560,7 @@ contains
 
       select case (coordinate)
          {^NOONED
-      case (spherical,yinyang)
+      case (spherical)
          xprob^LIM^DE=xprob^LIM^DE*two*dpi;
          \}
       case (cylindrical)
@@ -2069,7 +2050,6 @@ contains
 
       call MPI_FILE_READ(fh, stagger_mark_dat, 1, MPI_LOGICAL, st, er)
       if (stagger_grid .and. .not. stagger_mark_dat .or. .not.stagger_grid.and.stagger_mark_dat) then
-        if(yinyang_enabled) call mpistop('yinyang restart staggered field mode mismatch')
         write(*,*) "Warning: stagger grid flag differs from restart data:", stagger_mark_dat
         !call mpistop("change parameter to use stagger grid")
       end if
@@ -2146,14 +2126,6 @@ contains
     type(tree_node), pointer      :: pnode
 
     call MPI_BARRIER(icomm, ierrmpi)
-
-    if(yinyang_enabled) then
-      block
-        character(len=std_len) :: yy_name
-        write(yy_name,'(a,i4.4,a)') trim(base_filename),snapshotnext,'.dat'
-        call yy_checkpoint_begin(trim(yy_name))
-      end block
-    end if
 
     ! Allocate send/receive buffer
     n_values = count_ix(ixG^LL) * nw
@@ -2297,13 +2269,6 @@ contains
     end if
 
     call MPI_BARRIER(icomm, ierrmpi)
-    if(yinyang_enabled) then
-      block
-        character(len=std_len) :: yy_name
-        write(yy_name,'(a,i4.4,a)') trim(base_filename),snapshotnext,'.dat'
-        call yy_checkpoint(trim(yy_name),.true.)
-      end block
-    end if
   end subroutine write_snapshot
 
   !> Enable the debug field dump: register n named slots. Capture fields with
@@ -2430,6 +2395,7 @@ contains
   !> Routine to read in snapshots (.dat files). When it cannot recognize the
   !> file version, it will automatically try the 'old' reader.
   subroutine read_snapshot
+    use mod_snapshot_stream, only: stream_open
     use mod_usr_methods, only: usr_transform_w
     use mod_input_output_helper, only: count_ix
     use mod_forest
@@ -2463,6 +2429,7 @@ contains
     call MPI_BCAST(file_version,1,MPI_INTEGER,0,icomm,ierrmpi)
 
     if (all(compatible_versions /= file_version)) then
+      if (radsyn_read_mode=='stream') call mpistop('stream requires snapshot version 3, 4 or 5')
       if (mype == 0) print *, "Unknown version, trying old snapshot reader..."
       call MPI_FILE_CLOSE(file_handle,ierrmpi)
       call read_snapshot_old()
@@ -2491,11 +2458,22 @@ contains
     call MPI_BCAST(it,1,MPI_INTEGER,0,icomm,ierrmpi)
     call MPI_BCAST(global_time,1,MPI_DOUBLE_PRECISION,0,icomm,ierrmpi)
 
-    call yy_checkpoint(trim(restart_from_file),.false.)
     call MPI_BCAST(snapshotnext,1,MPI_INTEGER,0,icomm,ierrmpi)
     call MPI_BCAST(slicenext,1,MPI_INTEGER,0,icomm,ierrmpi)
     call MPI_BCAST(collapsenext,1,MPI_INTEGER,0,icomm,ierrmpi)
     call MPI_BCAST(stagger_mark_dat,1,MPI_LOGICAL,0,icomm,ierrmpi)
+
+    if (radsyn_read_mode=='stream') then
+      if (nw_found/=nw) call mpistop('stream requires unchanged snapshot variables')
+      call MPI_BCAST(offset_block_data,1,MPI_OFFSET,0,icomm,ierrmpi)
+      nleafs_active=nleafs
+      if (mype==0) call MPI_FILE_SEEK(file_handle,offset_tree_info,MPI_SEEK_SET,ierrmpi)
+      call read_forest(file_handle)
+      if (mype==0) call MPI_FILE_CLOSE(file_handle,ierrmpi)
+      call stream_open(offset_block_data,nleafs,stagger_mark_dat)
+      snapshotini=snapshotnext-1
+      return
+    endif
 
     ! Allocate send/receive buffer
     n_values = count_ix(ixG^LL) * nw_found

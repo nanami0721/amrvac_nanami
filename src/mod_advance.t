@@ -1,6 +1,5 @@
 !> Module containing all the time stepping schemes
 module mod_advance
-  use mod_basic_types, only: ct_stage_flux
 
   implicit none
   private
@@ -12,8 +11,6 @@ module mod_advance
   !> block-loop wall time across all substages within one full advance call,
   !> excluding ghostcell exchanges and flux conservation collectives).
   double precision :: lb_compute_accum = 0.0d0
-
-  type(ct_stage_flux), allocatable, save :: stage_fluxes(:)
 
   public :: advance
   public :: process
@@ -781,10 +778,6 @@ contains
     use mod_fix_conserve
     use mod_physics
     use mod_eos, only: prepare_eos_w_fields
-    use mod_finite_volume, only: finite_volume
-    use mod_yinyang, only: yy_runtime_ct_edges
-    use mod_usr_methods, only: usr_ct_stage, usr_set_electric_field, usr_set_wLR, usr_ct_preserves_cell_state
-    use mod_comm_lib, only: mpistop
 
     integer, intent(in) :: idim^LIM
     type(state), target :: psa(max_blocks) !< Compute fluxes based on this state
@@ -795,10 +788,8 @@ contains
     integer, intent(in) :: method(nlevelshi)
 
     double precision :: qdt
-    double precision :: lb_t0_advect1, lb_t0_block, ct_exchange_seconds,ct_exchange_start
+    double precision :: lb_t0_advect1, lb_t0_block
     integer :: iigrid, igrid
-    type(ct_velocity) :: stage_velocity
-    logical :: cache_primitive
 
     istep = istep+1
 
@@ -807,77 +798,8 @@ contains
     end if
 
     qdt=dtfactor*dt
-    ct_exchange_seconds=0.d0
     ! opedit: Just advance the active grids:
     if (lb_diagnose) lb_t0_advect1 = MPI_WTIME()
-    if(ct_stage_split) then
-      if(ndim/=3.or..not.stagger_grid.or.lb_automatic.or. &
-        local_timestep.or.dimsplit.or.t_stepper/=threestep.or.t_integrator/=ssprk3) &
-        call mpistop('split CT requires 3D global SSPRK3 without cost-weighted balancing')
-      if(refine_max_level/=1.and..not.yy_ct_experimental) &
-        call mpistop('split CT AMR requires experimental Yin-Yang CT')
-      if(any(method(1:refine_max_level)/=fs_tvdlf.and.method(1:refine_max_level)/=fs_hll)) &
-        call mpistop('split CT supports TVDLF or HLL at every mesh level')
-      if(.not.associated(phys_get_ct_edges).or..not.associated(phys_apply_ct_edges)) &
-        call mpistop('split CT requires UCT-HLL edge and curl procedures')
-      if(.not.allocated(stage_fluxes)) allocate(stage_fluxes(max_blocks))
-      ! Legacy hooks can write the input state. Only reuse a snapshot while it is valid.
-      cache_primitive=yy_ct_experimental.and..not.associated(usr_ct_stage).and. &
-           (usr_ct_preserves_cell_state.or. &
-           (.not.associated(usr_set_electric_field).and..not.associated(usr_set_wLR)))
-      ! Allocate outside the threaded kernel; retain storage across substages.
-      do iigrid=1,igridstail_active
-        igrid=igrids_active(iigrid)
-        if(.not.allocated(stage_fluxes(igrid)%face)) then
-          allocate(stage_fluxes(igrid)%face(ixG^T,nwflux,ndim))
-          allocate(stage_fluxes(igrid)%edge(ixG^T,sdim:3))
-        end if
-        if(cache_primitive.neqv.allocated(stage_fluxes(igrid)%primitive)) then
-          if(cache_primitive) then
-            allocate(stage_fluxes(igrid)%primitive(ixG^T,nw))
-          else
-            deallocate(stage_fluxes(igrid)%primitive)
-          end if
-        end if
-      end do
-      !$OMP PARALLEL DO PRIVATE(igrid,stage_velocity)
-      do iigrid=1,igridstail_active
-        igrid=igrids_active(iigrid);block=>ps(igrid)
-        ^D&dxlevel(^D)=rnode(rpdx^D_,igrid);
-        stage_fluxes(igrid)%face=0.d0
-        stage_fluxes(igrid)%edge=0.d0
-        call finite_volume(method(block%level),qdt,dtfactor,ixG^LL,ixM^LL,idim^LIM, &
-          qtC,psa(igrid),qt,psb(igrid),stage_fluxes(igrid)%face,stage_fluxes(igrid)%edge, &
-          rnode(rpdx1_:rnodehi,igrid),ps(igrid)%x,ct_stage_prepare,stage_velocity, &
-          ct_primitive=stage_fluxes(igrid)%primitive)
-      end do
-      !$OMP END PARALLEL DO
-      ! Every rank arrives once per RK stage, regardless of its block count.
-      if(associated(usr_ct_stage)) then
-        if(lb_diagnose) ct_exchange_start=MPI_WTIME()
-        call usr_ct_stage(qtC,qdt,psa,psb,stage_fluxes)
-        if(lb_diagnose) ct_exchange_seconds=MPI_WTIME()-ct_exchange_start
-      end if
-      if(yy_ct_experimental) then
-        if(lb_diagnose) ct_exchange_start=MPI_WTIME()
-        call yy_runtime_ct_edges(psa,stage_fluxes)
-        if(lb_diagnose) ct_exchange_seconds=ct_exchange_seconds+MPI_WTIME()-ct_exchange_start
-      end if
-      !$OMP PARALLEL DO PRIVATE(igrid)
-      do iigrid=1,igridstail_active
-        igrid=igrids_active(iigrid);block=>ps(igrid)
-        ^D&dxlevel(^D)=rnode(rpdx^D_,igrid);
-        call finite_volume(method(block%level),qdt,dtfactor,ixG^LL,ixM^LL,idim^LIM, &
-          qtC,psa(igrid),qt,psb(igrid),stage_fluxes(igrid)%face,stage_fluxes(igrid)%edge, &
-          rnode(rpdx1_:rnodehi,igrid),ps(igrid)%x,ct_stage_apply, &
-          ct_primitive=stage_fluxes(igrid)%primitive)
-        if(fix_conserve_global.and.fix_conserve_at_step) then
-          call store_flux(igrid,stage_fluxes(igrid)%face,idim^LIM,nwflux)
-          call store_edge(igrid,ixG^LL,stage_fluxes(igrid)%edge,idim^LIM)
-        end if
-      end do
-      !$OMP END PARALLEL DO
-    else
     !$OMP PARALLEL DO PRIVATE(igrid,lb_t0_block)
     do iigrid=1,igridstail_active; igrid=igrids_active(iigrid);
       if (lb_automatic) lb_t0_block = MPI_WTIME()
@@ -888,8 +810,7 @@ contains
       if (lb_automatic) block_cost(igrid) = block_cost(igrid) + (MPI_WTIME() - lb_t0_block)
     end do
     !$OMP END PARALLEL DO
-    end if ! staged or original block advance
-    if (lb_diagnose) lb_compute_accum = lb_compute_accum + (MPI_WTIME() - lb_t0_advect1) - ct_exchange_seconds
+    if (lb_diagnose) lb_compute_accum = lb_compute_accum + (MPI_WTIME() - lb_t0_advect1)
 
     ! opedit: Send flux for all grids, expects sends for all
     ! nsend_fc(^D), set in connectivity.t.

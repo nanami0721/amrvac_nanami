@@ -180,6 +180,10 @@ module mod_global_parameters
   double precision :: radio_beam_fwhm
   !> Output pixel size for radio beam post-processing in arcsec; <=0 uses FWHM/3
   double precision :: radio_beam_pixel_size
+  !> Offline native thick input: resident (default) or bounded stream
+  character(len=std_len) :: radsyn_read_mode='resident'
+  !> Per-rank stream work budget in MiB; excludes metadata, output images and tables
+  double precision :: radsyn_work_memory_mb=512.d0
   !> Number of image pixels processed in one ray-segment MPI batch
   integer :: radsyn_pixel_batch
   !> Maximum ray segments per pixel batch, as a factor of radsyn_pixel_batch; <=0 uses memory budget.
@@ -256,11 +260,6 @@ module mod_global_parameters
   integer :: mype
 
   !> The MPI communicator
-  logical :: yinyang_enabled=.false.
-  logical :: yy_radial_boundary_adjust=.false.
-  ! Experimental Yin-Yang UCT-HLL integration; disabled by default.
-  logical :: yy_ct_experimental=.false.
-  integer :: yy_patch=0, yy_world_rank=0, yy_world_size=1
   integer :: icomm
 
   !> A global MPI error return code
@@ -777,8 +776,6 @@ module mod_global_parameters
   !> removed later. Disabled by default; set this to true to opt in.
   logical :: ghostcell_comm_batched=.false.
   integer :: ghostcell_comm_batch_size=64
-  !> Receive remote sibling cell data into contiguous, reusable storage.
-  logical :: ghostcell_sibling_recv_buffer=.false.
   !> True for record electric field
   logical :: record_electric_field=.false.
 
@@ -841,7 +838,6 @@ module mod_global_parameters
 
   !> VAC-type MUSCL-Hancock: limit the corrector slopes on w^n (typelimited='previous'),
   !> for time_stepper='twostep' with the Predictor_Corrector integrator and a Hancock predictor
-  logical :: ct_stage_split = .false.
   logical :: limit_on_wold
   !> whether IMEX in use or not
   logical :: use_imex_scheme

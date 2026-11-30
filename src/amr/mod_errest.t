@@ -16,9 +16,7 @@ contains
     integer :: igrid, iigrid, ixCoG^L
     logical, dimension(:,:), allocatable :: refine2
 
-    ! A Yin-Yang rank can be empty after Morton partitioning and must still
-    ! join the patch reduction of refinement-buffer flags below.
-    if (igridstail==0.and..not.yinyang_enabled) return
+    if (igridstail==0) return
 
     select case (refine_criterion)
     case (1) 

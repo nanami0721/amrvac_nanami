@@ -19,18 +19,14 @@ contains
     double precision   :: dtmax, dxmin, cmax_mype
     double precision   :: tco_mype, tco_global, Tmax_mype, T_peak
     double precision   :: trac_alfa, trac_dmax, trac_tau, T_bott
-    logical :: yy_sts, early_cutoff
     integer, parameter :: niter_print = 2000
   
-    ! TRAC needs fresh per-cell cutoffs even when the timestep is prescribed.
-    yy_sts=yinyang_enabled.and.is_sts_initialized()
-    if (dtpar<=zero.or.phys_trac.or.(yy_sts.and.need_global_cmax)) then
+    if (dtpar<=zero) then
       dtmin_mype  = bigdouble
       cmax_mype   = zero
       tco_mype    = zero
       Tmax_mype   = zero
-      !$OMP PARALLEL DO PRIVATE(igrid,qdtnew,dtnew,dx^D) REDUCTION(min:dtmin_mype) &
-      !$OMP& REDUCTION(max:cmax_mype,tco_mype,Tmax_mype)
+      !$OMP PARALLEL DO PRIVATE(igrid,qdtnew,dtnew,dx^D) REDUCTION(min:dtmin_mype) REDUCTION(max:cmax_mype)
       do iigrid=1,igridstail_active; igrid=igrids_active(iigrid);
         dtnew=bigdouble
         dx^D=rnode(rpdx^D_,igrid);
@@ -40,21 +36,22 @@ contains
           ps(igrid)%dt(ixM^T)=bigdouble
         endif
         call getdt_courant_and_phys(ps(igrid)%w,ixG^LL,ixM^LL,qdtnew,dx^D,ps(igrid)%x,&
-             cmax_mype,tco_mype,Tmax_mype)
+             cmax_mype)
         dtnew=min(dtnew,qdtnew)
   
 !        call phys_get_dt(ps(igrid)%w,ixG^LL,ixM^LL,qdtnew,dx^D,ps(igrid)%x)
 !        dtnew=min(dtnew,qdtnew)
   
-        if (dtpar<=zero.and.associated(usr_get_dt)) then
+        if (associated(usr_get_dt)) then
            call usr_get_dt(ps(igrid)%w,ixG^LL,ixM^LL,qdtnew,dx^D,ps(igrid)%x)
            dtnew          = min(dtnew,qdtnew)
         end if
         dtmin_mype     = min(dtmin_mype,dtnew)
       end do
       !$OMP END PARALLEL DO
+    else
+       dtmin_mype=dtpar
     end if
-    if(dtpar>zero) dtmin_mype=dtpar
   
     if (dtmin_mype<dtmin) then
        write(unitterm,*)"Error: Time step too small!", dtmin_mype
@@ -82,7 +79,7 @@ contains
   
     if (dtpar<=zero) then
        call MPI_ALLREDUCE(dtmin_mype,dt,1,MPI_DOUBLE_PRECISION,MPI_MIN, &
-                          MPI_COMM_WORLD,ierrmpi)
+                          icomm,ierrmpi)
     else
        dt=dtmin_mype
     end if
@@ -105,9 +102,6 @@ contains
         write(unitterm,*) 'Warning: timesteps: ',dt,' exceeding output intervals ', dtsave(1:nfile)
       endif
     endif   
-    ! The LTRAC diffusivity bound needs the final cutoff of this step.
-    early_cutoff=yy_sts.and.phys_trac.and.phys_trac_type==2
-    if(early_cutoff) call finalize_trac_cutoff()
     if(is_sts_initialized()) then
       if(sourcetype_sts .eq. sourcetype_sts_split) then
         qdtnew = 0.5d0 * dt 
@@ -131,16 +125,14 @@ contains
     ! global Lax-Friedrich finite difference flux splitting needs fastest wave-speed
     ! so does GLM: 
     if(need_global_cmax)   call MPI_ALLREDUCE(cmax_mype,  cmax_global,  1,&
-         MPI_DOUBLE_PRECISION,MPI_MAX,MPI_COMM_WORLD,ierrmpi)
+         MPI_DOUBLE_PRECISION,MPI_MAX,icomm,ierrmpi)
   
-    if(phys_trac.and..not.early_cutoff) call finalize_trac_cutoff()
-
-    contains
-
-    subroutine finalize_trac_cutoff()
+    ! transition region adaptive thermal conduction (Johnston 2019 ApJL, 873, L22)
+    ! transition region adaptive thermal conduction (Johnston 2020 A&A, 635, 168)
+    if(phys_trac) then
       T_bott=2.d4/unit_temperature
       call MPI_ALLREDUCE(Tmax_mype,T_peak,1,MPI_DOUBLE_PRECISION,&
-           MPI_MAX,MPI_COMM_WORLD,ierrmpi)
+           MPI_MAX,icomm,ierrmpi)
       if(phys_trac_type==1) then
         !> 1D TRAC method
         trac_dmax=0.1d0
@@ -149,17 +141,19 @@ contains
         tco_global=zero
         {^IFONED
         call MPI_ALLREDUCE(tco_mype,tco_global,1,MPI_DOUBLE_PRECISION,&
-             MPI_MAX,MPI_COMM_WORLD,ierrmpi)
+             MPI_MAX,icomm,ierrmpi)
         }
       endif
       if(.not. associated(phys_trac_after_setdt)) call mpistop("phys_trac_after_setdt not set")
       ! trac_alfa,tco_global are set only for phys_trac_type=1, should not be a problem when not initialized
       ! side effect of modifying T_bott from mod_trac -> T_bott sent as param
       call phys_trac_after_setdt(tco_global,trac_alfa,T_peak, T_bott)
-    end subroutine finalize_trac_cutoff
-
+    end if 
+  
+    contains
+  
       !> compute CFL limited dt (for variable time stepping)
-      subroutine getdt_courant_and_phys(w,ixI^L,ixO^L,dtnew,dx^D,x,cmax_mype,tco_mype,Tmax_mype)
+      subroutine getdt_courant_and_phys(w,ixI^L,ixO^L,dtnew,dx^D,x,cmax_mype)
         use mod_global_parameters
         use mod_physics, only: phys_get_cmax, &
                                phys_get_tcutoff,phys_get_auxiliary, phys_to_primitive
@@ -167,7 +161,7 @@ contains
         integer, intent(in) :: ixI^L, ixO^L
         double precision, intent(in) :: x(ixI^S,1:ndim)
         double precision, intent(in)    :: dx^D
-        double precision, intent(inout) :: w(ixI^S,1:nw), dtnew, cmax_mype, tco_mype, Tmax_mype
+        double precision, intent(inout) :: w(ixI^S,1:nw), dtnew, cmax_mype
   
         double precision :: courantmax, dxinv(1:ndim), courantmaxtot, courantmaxtots
         double precision :: cmax(ixI^S), cmaxtot(ixI^S), wprim(ixI^S,1:nw)

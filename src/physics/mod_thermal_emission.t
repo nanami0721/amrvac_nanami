@@ -9,6 +9,8 @@
 
 module mod_thermal_emission
   use mod_global_parameters
+  use mod_snapshot_stream
+  use iso_fortran_env, only: int64
   use mod_geometry
   use mod_physics
   use mod_comm_lib, only: mpistop
@@ -398,6 +400,7 @@ module mod_thermal_emission
   end type te_fluid
 
   type radsyn_euv_cache
+    integer(int64) :: last_used=0
     integer :: igrid=0
     integer :: level=0
     integer :: rft=1
@@ -420,6 +423,12 @@ module mod_thermal_emission
 
   character(len=std_len) :: ray_method_active='legacy'
   logical :: sph_use_dda=.false.
+  logical :: radsyn_radio_active=.false.
+  integer :: stream_segment_cap=huge(1)
+  logical :: stream_segment_overflow=.false.
+  integer(int64) :: stream_cache_clock=0,stream_cache_hits=0,stream_cache_misses=0
+  integer(int64) :: stream_cache_evictions=0,stream_cache_peak=0,stream_retries=0,stream_peak_segments=0
+
 
 
   contains
@@ -438,6 +447,7 @@ module mod_thermal_emission
         call mpistop("dat_resolution_mode must be nominal or minimum")
       endif
 
+      radsyn_radio_active=trim(emission_model)=='radio_ff'
       sph_use_dda=.false.
       select case(trim(ray_method))
       case('auto','')
@@ -679,17 +689,47 @@ module mod_thermal_emission
       endif
     end subroutine pack_euv_image_outputs
 
+    subroutine radsyn_stream_report()
+      integer(int64) :: local(4),total(4),peak(2),global_peak(2)
+      if(.not.stream_active) return
+      local=[stream_cache_hits,stream_cache_misses,stream_cache_evictions,stream_retries]
+      call MPI_REDUCE(local,total,4,MPI_INTEGER8,MPI_SUM,0,icomm,ierrmpi)
+      if(mype==0) write(*,'(a,4(i0,1x))') 'stream cache hits/misses/evictions/retries: ',total
+      peak=[stream_cache_peak,stream_peak_segments]
+      call MPI_REDUCE(peak,global_peak,2,MPI_INTEGER8,MPI_MAX,0,icomm,ierrmpi)
+      if(mype==0) write(*,'(a,2(i0,1x))') 'stream cache bytes/segment high-water: ',global_peak
+      if(mype==0) write(*,'(a,i0)') 'stream per-rank segment cap: ',stream_segment_cap
+    end subroutine radsyn_stream_report
+
     subroutine radsyn_get_segment_batch_limits(pixel_batch_target,segment_batch_target,segment_comm_target)
       integer, intent(out) :: pixel_batch_target,segment_batch_target,segment_comm_target
 
       pixel_batch_target=max(1,radsyn_pixel_batch)
       if (radsyn_segment_batch_factor>0) then
-        segment_batch_target=max(128,radsyn_segment_batch_factor*pixel_batch_target)
+        segment_batch_target=int(max(128_int64,min(int(huge(1),int64), &
+          int(radsyn_segment_batch_factor,int64)*pixel_batch_target)))
       else
         segment_batch_target=max(128,int(min(dble(huge(segment_batch_target)),&
              max(128.d0,radsyn_segment_memory_mb*1048576.d0/256.d0))))
       endif
-      segment_comm_target=max(128,radsyn_segment_comm_factor*pixel_batch_target)
+      segment_comm_target=int(max(128_int64,min(int(huge(1),int64), &
+        int(radsyn_segment_comm_factor,int64)*pixel_batch_target)))
+      if(stream_active) then
+        stream_cache_clock=0
+        stream_cache_hits=0
+        stream_cache_misses=0
+        stream_cache_evictions=0
+        stream_cache_peak=0
+        stream_retries=0
+        stream_peak_segments=0
+        stream_segment_cap=int(min(int(huge(1),int64)/(10_int64*npe), &
+          (stream_budget-stream_state_reserve-stream_budget/4)/(256_int64*npe)))
+        if(stream_segment_cap<1) call mpistop('stream budget cannot hold ray segments')
+        segment_batch_target=min(segment_batch_target,stream_segment_cap)
+        stream_segment_cap=segment_batch_target
+        pixel_batch_target=min(pixel_batch_target,stream_segment_cap)
+        segment_comm_target=min(segment_comm_target,stream_segment_cap)
+      endif
     end subroutine radsyn_get_segment_batch_limits
 
     double precision function transfer_attenuation(tau)
@@ -3422,10 +3462,9 @@ module mod_thermal_emission
     end subroutine ray_box_intersection_cart
 
     subroutine build_cart_dda_faces(ixI^L,ixO^L,x,dx,xface1,xface2,xface3)
-      ! Slice state%dx to ixI at call sites: CT/odd ghost cells extend its
-      ! allocation beyond state%x; the explicit-shape dummy uses ixI strides.
+      ! Preserve strides for CT/odd-ghost layouts without packing slices.
       integer, intent(in) :: ixI^L, ixO^L
-      double precision, intent(in) :: x(ixI^S,1:ndim),dx(ixI^S,1:ndim)
+      double precision, intent(in) :: x(ixI^S,1:ndim),dx(ixImin1:,ixImin2:,ixImin3:,:)
       double precision, allocatable, intent(out) :: xface1(:),xface2(:),xface3(:)
 
       integer :: ix^D
@@ -3583,11 +3622,17 @@ module mod_thermal_emission
       double precision, allocatable :: tmp(:,:)
       integer :: new_capacity
 
+      if (stream_active) then
+        if(nseg>=stream_segment_cap) then
+          stream_segment_overflow=.true.
+          return
+        endif
+      endif
       if (capacity<=0) then
-        capacity=1024
+        capacity=min(1024,stream_segment_cap)
         allocate(segments(5,capacity))
       else if (nseg>=capacity) then
-        new_capacity=2*capacity
+        new_capacity=min(2*capacity,stream_segment_cap)
         allocate(tmp(5,new_capacity))
         tmp(:,1:capacity)=segments(:,1:capacity)
         call move_alloc(tmp,segments)
@@ -3686,7 +3731,8 @@ module mod_thermal_emission
       do i=ilo+1,ihi
         key=idx(i)
         j=i-1
-        do while (j>=ilo .and. segments(2,idx(j))>segments(2,key))
+        do while (j>=ilo)
+          if (segments(2,idx(j))<=segments(2,key)) exit
           idx(j+1)=idx(j)
           j=j-1
         enddo
@@ -3902,6 +3948,9 @@ module mod_thermal_emission
       deallocate(EUVs,Dpls)
     end subroutine integrate_EUV_cart_dda_datresol
 
+  }
+
+  {^IFTHREED
     subroutine integrate_EUV_cart_dda_thick_datresol(nXIF1,nXIF2,xIF1,xIF2,fl,EUV,Dpl,Tau,EUVthin)
       use mod_global_parameters
 
@@ -3955,33 +4004,8 @@ module mod_thermal_emission
         ^D&ixImax^D=ixghi^D\
 
         cache(iigrid)%igrid=igrid
-        allocate(cache(iigrid)%source(ixI^S),cache(iigrid)%opacity(ixI^S),&
-                 cache(iigrid)%sourcev(ixI^S),rho(ixI^S))
-        cache(iigrid)%source=zero
-        cache(iigrid)%opacity=zero
-        cache(iigrid)%sourcev=zero
-        if (trim(emission_model)=='radio_ff') then
-          call get_radio_ff_source_opacity(ixI^L,ixO^L,ps(igrid)%w,ps(igrid)%x,fl,&
-                                           cache(iigrid)%source,cache(iigrid)%opacity)
-        else
-          call get_EUV(wavelength,ixI^L,ixO^L,ps(igrid)%w,ps(igrid)%x,fl,cache(iigrid)%source)
-          cache(iigrid)%source(ixO^S)=cache(iigrid)%source(ixO^S)/instrument_resolution_factor**2
-          call get_EUV_HHe_opacity(wavelength,ixI^L,ixO^L,ps(igrid)%w,ps(igrid)%x,fl,cache(iigrid)%opacity)
-          call fl%get_rho(ps(igrid)%w,ps(igrid)%x,ixI^L,ixO^L,rho)
-          do ix1=ixOmin1,ixOmax1
-            do ix2=ixOmin2,ixOmax2
-              do ix3=ixOmin3,ixOmax3
-                if (rho(ix^D)>smalldouble) then
-                  vlos=(ps(igrid)%w(ix^D,iw_mom(1))*vec_LOS(1)+&
-                        ps(igrid)%w(ix^D,iw_mom(2))*vec_LOS(2)+&
-                        ps(igrid)%w(ix^D,iw_mom(3))*vec_LOS(3))/rho(ix^D)
-                  cache(iigrid)%sourcev(ix^D)=cache(iigrid)%source(ix^D)*vlos
-                endif
-              enddo
-            enddo
-          enddo
-        endif
-        deallocate(rho)
+        call stream_geometry(igrid)
+        if (.not.stream_active) call radsyn_fill_cart_cache(cache(iigrid),igrid,fl)
         cache(iigrid)%box_min(1)=rnode(rpxmin1_,igrid)
         cache(iigrid)%box_min(2)=rnode(rpxmin2_,igrid)
         cache(iigrid)%box_min(3)=rnode(rpxmin3_,igrid)
@@ -3994,6 +4018,7 @@ module mod_thermal_emission
         call cart_dda_block_pixel_range(cache(iigrid)%box_min,cache(iigrid)%box_max,&
              nXIF1,nXIF2,xIF1,xIF2,cache(iigrid)%ixPmin1,cache(iigrid)%ixPmax1,&
              cache(iigrid)%ixPmin2,cache(iigrid)%ixPmax2,cache(iigrid)%has_pixels)
+        call stream_release()
       enddo
 
       nPixTotal=nXIF1*nXIF2
@@ -4005,6 +4030,7 @@ module mod_thermal_emission
         batchReduced=.false.
 
         do while (.not. batchAccepted)
+          stream_segment_overflow=.false.
           nseg=0
           capacity=0
           profile_batch=zero
@@ -4021,6 +4047,9 @@ module mod_thermal_emission
             ixPmax2=cache(iigrid)%ixPmax2
             has_pixels=cache(iigrid)%has_pixels
             if (.not. has_pixels) cycle
+            if ((ixPmax2-1)*nXIF1+ixPmax1<ipixStart) cycle
+            if ((ixPmin2-1)*nXIF1+ixPmin1>ipixEnd) cycle
+            if (stream_active) call radsyn_stream_cache_get(cache,iigrid,fl,.true.)
 
             do ixP2=ixPmin2,ixPmax2
               iFirst=max(ipixStart,(ixP2-1)*nXIF1+ixPmin1)
@@ -4047,8 +4076,13 @@ module mod_thermal_emission
             enddo
           enddo
 
+          if(stream_active) stream_peak_segments=max(stream_peak_segments,int(nseg,int64))
+          if (stream_segment_overflow) nseg=stream_segment_cap+1
           call MPI_ALLREDUCE(nseg,maxNsegBatch,1,MPI_INTEGER,MPI_MAX,icomm,ierrmpi)
+          if (stream_active.and.maxNsegBatch>stream_segment_cap.and.nPixBatch==1) &
+            call mpistop('one pixel exceeds stream segment budget; increase radsyn_work_memory_mb')
           if (maxNsegBatch>maxSegBatchTarget .and. nPixBatch>1) then
+            if(stream_active) stream_retries=stream_retries+1
             nPixBatch=max(1,nPixBatch/2)
             ipixEnd=ipixStart+nPixBatch-1
             if (allocated(segments)) deallocate(segments)
@@ -4059,7 +4093,8 @@ module mod_thermal_emission
         enddo
 
         profile_local=profile_local+profile_batch
-        if (radsyn_verbose .and. mype==0 .and. batchReduced) then
+        if (radsyn_verbose .and. mype==0 .and. batchReduced .and. &
+            (.not.stream_active.or.stream_retries<=8)) then
           write(*,'(a,3(i0,1x))') ' cart_dda thick adaptive batch: ',&
                ipixStart,ipixEnd,maxNsegBatch
         endif
@@ -4096,6 +4131,8 @@ module mod_thermal_emission
         totalCount=sum(recvCounts)
         totalSeg=totalCount/nSegVars
         profile_local(4)=profile_local(4)+dble(totalCount)
+        if(stream_active.and.int(totalSeg,int64)>int(npe,int64)*stream_segment_cap) &
+          call mpistop('stream receive count exceeds reserved capacity')
         allocate(segments_recv(nSegVars,max(1,totalSeg)))
 
         recvFill=0
@@ -4198,6 +4235,8 @@ module mod_thermal_emission
         if (allocated(cache(iigrid)%xface3)) deallocate(cache(iigrid)%xface3)
       enddo
       deallocate(cache)
+      call radsyn_stream_report()
+      stream_segment_cap=huge(1)
       deallocate(sendCounts,recvCounts,sendDispls,recvDispls,roundSendCounts,roundRecvCounts,&
                  roundSendDispls,roundRecvDispls,ownerSegCounts,ownerOffsets,bucketCounts,&
                  bucketOffsets,bucketFill)
@@ -4218,6 +4257,112 @@ module mod_thermal_emission
       endif
     end subroutine integrate_EUV_cart_dda_thick_datresol
 
+  }
+
+  {^IFTHREED
+    subroutine radsyn_fill_cart_cache(entry,igrid,fl)
+      type(radsyn_euv_cache), intent(inout) :: entry
+      integer, intent(in) :: igrid
+      type(te_fluid), intent(in) :: fl
+      integer :: ixI^L,ixO^L,ix^D
+      double precision :: vlos
+      double precision, allocatable :: rho(:^D&)
+      ixI^L=ixG^LL;
+      ixO^L=ixM^LL;
+      call stream_load(igrid)
+        allocate(entry%source(ixI^S),entry%opacity(ixI^S),&
+                 entry%sourcev(ixI^S),rho(ixI^S))
+        entry%source=zero
+        entry%opacity=zero
+        entry%sourcev=zero
+        if (radsyn_radio_active) then
+          call get_radio_ff_source_opacity(ixI^L,ixO^L,ps(igrid)%w,ps(igrid)%x,fl,&
+                                           entry%source,entry%opacity)
+        else
+          call get_EUV(wavelength,ixI^L,ixO^L,ps(igrid)%w,ps(igrid)%x,fl,entry%source)
+          entry%source(ixO^S)=entry%source(ixO^S)/instrument_resolution_factor**2
+          call get_EUV_HHe_opacity(wavelength,ixI^L,ixO^L,ps(igrid)%w,ps(igrid)%x,fl,entry%opacity)
+          call fl%get_rho(ps(igrid)%w,ps(igrid)%x,ixI^L,ixO^L,rho)
+          do ix1=ixOmin1,ixOmax1
+            do ix2=ixOmin2,ixOmax2
+              do ix3=ixOmin3,ixOmax3
+                if (rho(ix^D)>smalldouble) then
+                  vlos=(ps(igrid)%w(ix^D,iw_mom(1))*vec_LOS(1)+&
+                        ps(igrid)%w(ix^D,iw_mom(2))*vec_LOS(2)+&
+                        ps(igrid)%w(ix^D,iw_mom(3))*vec_LOS(3))/rho(ix^D)
+                  entry%sourcev(ix^D)=entry%source(ix^D)*vlos
+                endif
+              enddo
+            enddo
+          enddo
+        endif
+        deallocate(rho)
+
+      call stream_release()
+    end subroutine radsyn_fill_cart_cache
+
+    subroutine radsyn_fill_sph_cache(entry,igrid,fl)
+      type(radsyn_euv_cache), intent(inout) :: entry
+      integer, intent(in) :: igrid
+      type(te_fluid), intent(in) :: fl
+      integer :: ixI^L,ixO^L,ix^D
+      double precision :: vlos
+      double precision, allocatable :: rho(:^D&)
+      ixI^L=ixG^LL;
+      ixO^L=ixM^LL;
+      call stream_load(igrid)
+        allocate(entry%source(ixI^S),entry%opacity(ixI^S))
+        entry%source=zero
+        entry%opacity=zero
+        call get_EUV(wavelength,ixI^L,ixO^L,ps(igrid)%w,ps(igrid)%x,fl,entry%source)
+        entry%source(ixO^S)=entry%source(ixO^S)/instrument_resolution_factor**2
+        call get_EUV_HHe_opacity(wavelength,ixI^L,ixO^L,ps(igrid)%w,ps(igrid)%x,fl,entry%opacity)
+
+      call stream_release()
+    end subroutine radsyn_fill_sph_cache
+
+    subroutine radsyn_stream_cache_get(cache,which,fl,cart)
+      type(radsyn_euv_cache), intent(inout) :: cache(:)
+      integer, intent(in) :: which
+      type(te_fluid), intent(in) :: fl
+      logical, intent(in) :: cart
+      integer :: i,victim,resident,limit
+      integer(int64) :: block_bytes,oldest
+      stream_cache_clock=stream_cache_clock+1
+      if(allocated(cache(which)%source)) then
+        stream_cache_hits=stream_cache_hits+1
+      else
+        stream_cache_misses=stream_cache_misses+1
+        block_bytes=24_int64*int(ixGhi1-ixGlo1+1,int64)*(ixGhi2-ixGlo2+1)*(ixGhi3-ixGlo3+1)
+        limit=int(min(int(huge(1),int64),stream_budget/4/block_bytes))
+        if(limit<1) call mpistop('stream budget cannot hold one derived block')
+        resident=0; victim=0; oldest=huge(oldest)
+        do i=1,size(cache)
+          if(.not.allocated(cache(i)%source)) cycle
+          resident=resident+1
+          if(cache(i)%last_used<oldest) then
+            oldest=cache(i)%last_used
+            victim=i
+          endif
+        enddo
+        if(resident>=limit) then
+          deallocate(cache(victim)%source,cache(victim)%opacity)
+          if(allocated(cache(victim)%sourcev)) deallocate(cache(victim)%sourcev)
+          stream_cache_evictions=stream_cache_evictions+1
+        endif
+        stream_cache_peak=max(stream_cache_peak,int(min(resident+1,limit),int64)*block_bytes)
+        if(cart) then
+          call radsyn_fill_cart_cache(cache(which),cache(which)%igrid,fl)
+        else
+          call radsyn_fill_sph_cache(cache(which),cache(which)%igrid,fl)
+        endif
+      endif
+      cache(which)%last_used=stream_cache_clock
+    end subroutine radsyn_stream_cache_get
+
+  }
+
+  {^IFTHREED
     subroutine integrate_EUV_thick_datresol(nXIF1,nXIF2,fl,EUV,Dpl,Tau,EUVthin)
       use mod_global_parameters
 
@@ -4433,10 +4578,9 @@ module mod_thermal_emission
   {^IFTHREED
 
     subroutine build_sph_intersection_faces(ixI^L,ixO^L,x,dx,rface,thetaface,phiface)
-      ! Slice state%dx to ixI at call sites: CT/odd ghost cells extend its
-      ! allocation beyond state%x; the explicit-shape dummy uses ixI strides.
+      ! Preserve strides for CT/odd-ghost layouts without packing slices.
       integer, intent(in) :: ixI^L, ixO^L
-      double precision, intent(in) :: x(ixI^S,1:ndim),dx(ixI^S,1:ndim)
+      double precision, intent(in) :: x(ixI^S,1:ndim),dx(ixImin1:,ixImin2:,ixImin3:,:)
       double precision, allocatable, intent(out) :: rface(:),thetaface(:),phiface(:)
       integer :: ix1,ix2,ix3
 
@@ -4501,7 +4645,8 @@ module mod_thermal_emission
       do i=2,nt
         key=tvals(i)
         j=i-1
-        do while (j>=1 .and. tvals(j)>key)
+        do while (j>=1)
+          if (tvals(j)<=key) exit
           tvals(j+1)=tvals(j)
           j=j-1
         enddo
@@ -5130,8 +5275,9 @@ module mod_thermal_emission
       integer :: nt,i,nsegStart,ix^D
       double precision :: tvals(12),posMid(1:3),t0,t1,tMid
       double precision :: dir2,origin2,odotd,aa,bb,cc,disc,root,cth2,denom,numer
-      logical :: inside,ok
+      logical :: inside,ok,overflow_before
 
+      overflow_before=stream_segment_overflow
       fallback=.false.
       nsegStart=nseg
       nt=0
@@ -5195,6 +5341,7 @@ module mod_thermal_emission
              t0,t1,segments,nseg,capacity,ok)
         if (.not. ok) then
           nseg=nsegStart
+          stream_segment_overflow=overflow_before
           fallback=.true.
           call collect_EUV_sph_intersection_segments(ixI^L,ixO^L,source,opacity,&
                pixel_id,ray_origin,ximg1,ximg2,rface,thetaface,phiface,rface2,&
@@ -5344,14 +5491,12 @@ module mod_thermal_emission
         ^D&ixImax^D=ixghi^D\
 
         cache(iigrid)%igrid=igrid
-        allocate(cache(iigrid)%source(ixI^S),cache(iigrid)%opacity(ixI^S))
-        cache(iigrid)%source=zero
-        cache(iigrid)%opacity=zero
-        call get_EUV(wavelength,ixI^L,ixO^L,ps(igrid)%w,ps(igrid)%x,fl,cache(iigrid)%source)
-        cache(iigrid)%source(ixO^S)=cache(iigrid)%source(ixO^S)/instrument_resolution_factor**2
-        call get_EUV_HHe_opacity(wavelength,ixI^L,ixO^L,ps(igrid)%w,ps(igrid)%x,fl,cache(iigrid)%opacity)
-        phys_max_local(1)=max(phys_max_local(1),maxval(cache(iigrid)%source(ixO^S)))
-        phys_max_local(2)=max(phys_max_local(2),maxval(cache(iigrid)%opacity(ixO^S)))
+        call stream_geometry(igrid)
+        if (.not.stream_active) call radsyn_fill_sph_cache(cache(iigrid),igrid,fl)
+        if (.not.stream_active) then
+          phys_max_local(1)=max(phys_max_local(1),maxval(cache(iigrid)%source(ixO^S)))
+          phys_max_local(2)=max(phys_max_local(2),maxval(cache(iigrid)%opacity(ixO^S)))
+        endif
         call build_sph_intersection_faces(ixI^L,ixO^L,ps(igrid)%x,ps(igrid)%dx(ixI^S,1:ndim),&
                                           cache(iigrid)%rface,cache(iigrid)%thetaface,&
                                           cache(iigrid)%phiface)
@@ -5367,6 +5512,7 @@ module mod_thermal_emission
              cache(iigrid)%phiface,ixO^L,numXI1,numXI2,xI1,xI2,dxI,&
              cache(iigrid)%ixPmin1,cache(iigrid)%ixPmax1,&
              cache(iigrid)%ixPmin2,cache(iigrid)%ixPmax2,cache(iigrid)%has_pixels)
+        call stream_release()
       enddo
 
       nPixTotal=numXI1*numXI2
@@ -5378,6 +5524,7 @@ module mod_thermal_emission
         batchReduced=.false.
 
         do while (.not. batchAccepted)
+          stream_segment_overflow=.false.
           nseg=0
           capacity=0
           profile_batch=zero
@@ -5395,6 +5542,11 @@ module mod_thermal_emission
             ixPmax2=cache(iigrid)%ixPmax2
             has_pixels=cache(iigrid)%has_pixels
             if (.not. has_pixels) cycle
+            if ((ixPmax2-1)*numXI1+ixPmax1<ipixStart) cycle
+            if ((ixPmin2-1)*numXI1+ixPmin1>ipixEnd) cycle
+            if (stream_active) call radsyn_stream_cache_get(cache,iigrid,fl,.false.)
+            phys_max_local(1)=max(phys_max_local(1),maxval(cache(iigrid)%source(ixO^S)))
+            phys_max_local(2)=max(phys_max_local(2),maxval(cache(iigrid)%opacity(ixO^S)))
 
             do ixP2=ixPmin2,ixPmax2
               iFirst=max(ipixStart,(ixP2-1)*numXI1+ixPmin1)
@@ -5432,8 +5584,13 @@ module mod_thermal_emission
             enddo
           enddo
 
+          if(stream_active) stream_peak_segments=max(stream_peak_segments,int(nseg,int64))
+          if (stream_segment_overflow) nseg=stream_segment_cap+1
           call MPI_ALLREDUCE(nseg,maxNsegBatch,1,MPI_INTEGER,MPI_MAX,icomm,ierrmpi)
+          if (stream_active.and.maxNsegBatch>stream_segment_cap.and.nPixBatch==1) &
+            call mpistop('one pixel exceeds stream segment budget; increase radsyn_work_memory_mb')
           if (maxNsegBatch>maxSegBatchTarget .and. nPixBatch>1) then
+            if(stream_active) stream_retries=stream_retries+1
             nPixBatch=max(1,nPixBatch/2)
             ipixEnd=ipixStart+nPixBatch-1
             if (allocated(segments)) deallocate(segments)
@@ -5445,7 +5602,8 @@ module mod_thermal_emission
 
         profile_local=profile_local+profile_batch
         phys_sum_local=phys_sum_local+phys_sum_batch
-        if (radsyn_verbose .and. mype==0 .and. batchReduced) then
+        if (radsyn_verbose .and. mype==0 .and. batchReduced .and. &
+            (.not.stream_active.or.stream_retries<=8)) then
           if (sph_use_dda) then
             write(*,'(a,3(i0,1x))') ' sph_dda thick adaptive batch: ',&
                  ipixStart,ipixEnd,maxNsegBatch
@@ -5487,6 +5645,8 @@ module mod_thermal_emission
         totalCount=sum(recvCounts)
         totalSeg=totalCount/nSegVars
         profile_local(4)=profile_local(4)+dble(totalCount)
+        if(stream_active.and.int(totalSeg,int64)>int(npe,int64)*stream_segment_cap) &
+          call mpistop('stream receive count exceeds reserved capacity')
         allocate(segments_recv(nSegVars,max(1,totalSeg)))
 
         recvFill=0
@@ -5592,6 +5752,8 @@ module mod_thermal_emission
         if (allocated(cache(iigrid)%phi_cos)) deallocate(cache(iigrid)%phi_cos)
       enddo
       deallocate(cache)
+      call radsyn_stream_report()
+      stream_segment_cap=huge(1)
       deallocate(sendCounts,recvCounts,sendDispls,recvDispls,roundSendCounts,roundRecvCounts,&
                  roundSendDispls,roundRecvDispls,ownerSegCounts,ownerOffsets,bucketCounts,&
                  bucketOffsets,bucketFill)
@@ -5642,6 +5804,7 @@ module mod_thermal_emission
 
       do iigrid=1,igridstail
         igrid=igrids(iigrid)
+        call stream_geometry(igrid)
         ^D&ixOmin^D=ixmlo^D\
         ^D&ixOmax^D=ixmhi^D\
         ^D&ixImin^D=ixglo^D\
@@ -5669,6 +5832,7 @@ module mod_thermal_emission
           enddo
         enddo
         deallocate(rface,thetaface,phiface)
+        call stream_release()
       enddo
 
       call MPI_ALLREDUCE(local_min1,xImin1,1,MPI_DOUBLE_PRECISION,MPI_MIN,icomm,ierrmpi)
@@ -5730,6 +5894,7 @@ module mod_thermal_emission
       local_min=huge(one)
       do iigrid=1,igridstail
         igrid=igrids(iigrid)
+        call stream_geometry(igrid)
         ^D&ixOmin^D=ixmlo^D\
         ^D&ixOmax^D=ixmhi^D\
         ^D&ixImin^D=ixglo^D\
@@ -5754,6 +5919,7 @@ module mod_thermal_emission
             enddo
           enddo
         enddo
+        call stream_release()
       enddo
 
       call MPI_ALLREDUCE(local_min,global_min,1,MPI_DOUBLE_PRECISION,MPI_MIN,&

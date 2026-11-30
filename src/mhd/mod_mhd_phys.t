@@ -281,7 +281,7 @@ module mod_mhd_phys
   public :: mhd_e_to_ei
   public :: mhd_ei_to_e
   public :: mhd_semirelati_vel_emech, mhd_semirelati_p, mhd_semirelati_eint
-  public :: mhd_face_to_center, mhd_ct_sync_center
+  public :: mhd_face_to_center
   public :: get_divb
   public :: get_current
   !> needed  public if we want to use the ambipolar coefficient in the user file
@@ -893,13 +893,9 @@ contains
         transverse_ghost_cells = 2
         phys_get_ct_velocity => mhd_get_ct_velocity_hll
         phys_update_faces => mhd_update_faces_hll
-        phys_get_ct_edges => mhd_get_ct_edges_hll
-        phys_apply_ct_edges => mhd_apply_ct_edges_hll
       case default
         call mpistop('choose average, uct_contact,or uct_hll for type_ct!')
       end select
-      if((total_energy.or.(yinyang_enabled.and.mhd_internal_e)).and..not.B0field.and..not.mhd_semirelativistic) &
-        phys_ct_sync_center => mhd_ct_sync_center
       phys_face_to_center => mhd_face_to_center
       phys_modify_wLR => mhd_modify_wLR
     else if(ndim>1) then
@@ -1034,7 +1030,7 @@ contains
       if(ndim==1) then
         call add_sts_method(mhd_get_tc_dt_hd,mhd_sts_set_source_tc_hd,e_,1,e_,1,.false.)
       else
-        call add_sts_method(mhd_get_tc_dt_mhd,mhd_sts_set_source_tc_mhd,e_,1,e_,1,.false.,yy_sts_energy=.true.)
+        call add_sts_method(mhd_get_tc_dt_mhd,mhd_sts_set_source_tc_mhd,e_,1,e_,1,.false.)
       end if
       if(.not.mhd_internal_e) call set_conversion_methods_to_head(phys_e_to_ei, phys_ei_to_e)
       call set_error_handling_to_head(mhd_tc_handle_small_e)
@@ -1484,38 +1480,6 @@ contains
     use mod_fld
 
     double precision :: a,b,Xfrac,Yfrac
-    integer :: yy_adjust_local,yy_adjust_global
-
-    if(yinyang_enabled) then
-      ! Radial divB closure needs angular ghosts before its derivative stencil.
-      ! Parse once; all ranks must follow the same overset collective sequence.
-      yy_radial_boundary_adjust= &
-        (boundary_divbfix(1).and.any(typeboundary(:,1)==bc_special)).or. &
-        (boundary_divbfix(2).and.any(typeboundary(:,2)==bc_special))
-      ! Integer reduction also avoids compiler/MPI logical representation differences.
-      yy_adjust_local=0
-      if(yy_radial_boundary_adjust) yy_adjust_local=1
-      call MPI_ALLREDUCE(yy_adjust_local,yy_adjust_global,1, &
-        MPI_INTEGER,MPI_MAX,MPI_COMM_WORLD,ierrmpi)
-      yy_radial_boundary_adjust=yy_adjust_global/=0
-      if(yy_ct_experimental) then
-        if(type_divb/=divb_ct.or..not.mhd_energy.or..not.(total_energy.or.mhd_internal_e)) &
-          call mpistop('Yin-Yang CT requires CT with total or internal energy')
-      else
-        if(.not.mhd_glm.or.type_divb/=divb_glm.or..not.mhd_energy.or. &
-           .not.(total_energy.or.mhd_internal_e)) &
-          call mpistop('Yin-Yang GLM requires total or internal energy')
-      end if
-      if(mhd_hyperbolic_tc.and.(yy_ct_experimental.or.mhd_hyperbolic_tc_use_perp)) &
-        call mpistop("Yin-Yang hyperbolic conduction requires GLM and field-aligned heat flux")
-      if(mhd_trac.and.mhd_trac_type/=2) call mpistop("Yin-Yang MHD supports only LTRAC (mhd_trac_type=2)")
-      if(mhd_semirelativistic.or.mhd_hydrodynamic_e.or.mhd_uawsom.or. &
-         mhd_radiative_transfer.or.mhd_radiation_fld.or. &
-         mhd_rotating_frame.or.mhd_viscosity.or.mhd_hall.or.mhd_ambipolar.or. &
-         mhd_magnetofriction.or.mhd_cak_force.or.mhd_equi_thermal.or.mhd_fip.or. &
-         mhd_eta/=0.d0.or.mhd_eta_hyper/=0.d0.or.mhd_etah/=0.d0) &
-        call mpistop('Unsupported physics option in Yin-Yang MHD')
-    end if
 
     if(mhd_radiative_transfer) call rt_sc_setup()
 
@@ -3291,7 +3255,7 @@ contains
     double precision :: Te(ixI^S),lts(ixI^S)
     double precision, dimension(1:ndim) :: Bdir, bunitvec
     double precision, dimension(ixI^S,1:ndim) :: gradT
-    double precision :: ltrc,ltrp,altr,field_scale
+    double precision :: ltrc,ltrp,altr
     ! TRAC-7 (Johnston et al. 2021, A&A 654 A2) field-aligned local method
     double precision :: Q_heat(ixI^S), ne(ixI^S), nH_arr(ixI^S)
     double precision :: Bvec(1:ndir)
@@ -3470,36 +3434,100 @@ contains
         call gradientF(Te,x,ixI^L,hxP^L,idims,gradT(ixI^S,idims),1,.true.)
         call gradientF(Te,x,ixI^L,jxP^L,idims,gradT(ixI^S,idims),1,.false.)
       end do
-      {do ix^DB=ixPmin^DB,ixPmax^DB\}
-        bdir=w(ix^D,iw_mag(1:ndim))
-        if(B0field) bdir=bdir+block%B0(ix^D,1:ndim,0)
-        field_scale=maxval(abs(bdir))
-        if(field_scale>zero) then
-          bdir=bdir/field_scale
-          bunitvec=bdir/sqrt(sum(bdir**2))
-        else
-          bunitvec=zero
-        end if
-        lts(ix^D)=min(^D&block%ds({ix^D},^D))*abs(^D&gradT({ix^D},^D)*bunitvec(^D)+)/Te(ix^D)
-        ! Leave headroom for the three-point smoothing sum.
-        lts(ix^D)=exp(min(log(huge(one)/16.d0),ltrp*max(zero,lts(ix^D)-log(ltrc))))
-        ! The gradient has been consumed. Keep this cell's smoothing weights.
-        gradT(ix^D,1:ndim)=bunitvec**2
-      {end do\}
-
+      ! b unit vector: magnetic field direction vector
+      if(B0field) then
+       {do ix^DB=ixPmin^DB,ixPmax^DB\}
+          ^D&bdir(^D)=w({ix^D},iw_mag(^D))+block%B0({ix^D},^D,0)\
+          {^IFTWOD
+          if(Bdir(1)/=0.d0) then
+            bunitvec(1)=sign(1.d0,Bdir(1))/dsqrt(1.d0+(Bdir(2)/Bdir(1))**2)
+          else
+            bunitvec(1)=0.d0
+          end if
+          if(Bdir(2)/=0.d0) then
+            bunitvec(2)=sign(1.d0,Bdir(2))/dsqrt(1.d0+(Bdir(1)/Bdir(2))**2)
+          else
+            bunitvec(2)=0.d0
+          end if
+          }
+          {^IFTHREED
+          if(Bdir(1)/=0.d0) then
+            bunitvec(1)=sign(1.d0,Bdir(1))/dsqrt(1.d0+(Bdir(2)/Bdir(1))**2+(Bdir(3)/Bdir(1))**2)
+          else
+            bunitvec(1)=0.d0
+          end if
+          if(Bdir(2)/=0.d0) then
+            bunitvec(2)=sign(1.d0,Bdir(2))/dsqrt(1.d0+(Bdir(1)/Bdir(2))**2+(Bdir(3)/Bdir(2))**2)
+          else
+            bunitvec(2)=0.d0
+          end if
+          if(Bdir(3)/=0.d0) then
+            bunitvec(3)=sign(1.d0,Bdir(3))/dsqrt(1.d0+(Bdir(1)/Bdir(3))**2+(Bdir(2)/Bdir(3))**2)
+          else
+            bunitvec(3)=0.d0
+          end if
+          }
+          ! temperature length scale inversed
+          lts(ix^D)=abs(^D&gradT({ix^D},^D)*bunitvec(^D)+)/Te(ix^D)
+          ! fraction of cells size to temperature length scale
+          lts(ix^D)=min(^D&block%ds({ix^D},^D))*lts(ix^D)
+          lts(ix^D)=max(one,(exp(lts(ix^D))/ltrc)**ltrp)
+       {end do\}
+      else
+       {do ix^DB=ixPmin^DB,ixPmax^DB\}
+         {^IFTWOD
+          if(w(ix^D,iw_mag(1))/=0.d0) then
+            bunitvec(1)=sign(1.d0,w(ix^D,iw_mag(1)))/dsqrt(1.d0+(w(ix^D,iw_mag(2))/w(ix^D,iw_mag(1)))**2)
+          else
+            bunitvec(1)=0.d0
+          end if
+          if(w(ix^D,iw_mag(2))/=0.d0) then
+            bunitvec(2)=sign(1.d0,w(ix^D,iw_mag(2)))/dsqrt(1.d0+(w(ix^D,iw_mag(1))/w(ix^D,iw_mag(2)))**2)
+          else
+            bunitvec(2)=0.d0
+          end if
+         }
+         {^IFTHREED
+          if(w(ix^D,iw_mag(1))/=0.d0) then
+            bunitvec(1)=sign(1.d0,w(ix^D,iw_mag(1)))/dsqrt(1.d0+(w(ix^D,iw_mag(2))/w(ix^D,iw_mag(1)))**2+&
+              (w(ix^D,iw_mag(3))/w(ix^D,iw_mag(1)))**2)
+          else
+            bunitvec(1)=0.d0
+          end if
+          if(w(ix^D,iw_mag(2))/=0.d0) then
+            bunitvec(2)=sign(1.d0,w(ix^D,iw_mag(2)))/dsqrt(1.d0+(w(ix^D,iw_mag(1))/w(ix^D,iw_mag(2)))**2+&
+              (w(ix^D,iw_mag(3))/w(ix^D,iw_mag(2)))**2)
+          else
+            bunitvec(2)=0.d0
+          end if
+          if(w(ix^D,iw_mag(3))/=0.d0) then
+            bunitvec(3)=sign(1.d0,w(ix^D,iw_mag(3)))/dsqrt(1.d0+(w(ix^D,iw_mag(1))/w(ix^D,iw_mag(3)))**2+&
+              (w(ix^D,iw_mag(2))/w(ix^D,iw_mag(3)))**2)
+          else
+            bunitvec(3)=0.d0
+          end if
+         }
+          ! temperature length scale inversed
+          lts(ix^D)=abs(^D&gradT({ix^D},^D)*bunitvec(^D)+)/Te(ix^D)
+          ! fraction of cells size to temperature length scale
+          lts(ix^D)=min(^D&block%ds({ix^D},^D))*lts(ix^D)
+          lts(ix^D)=max(one,(exp(lts(ix^D))/ltrc)**ltrp)
+       {end do\}
+      end if
+  
       ! need one ghost layer for thermal conductivity
       ixP^L=ixO^L^LADD1;
      {do ix^DB=ixPmin^DB,ixPmax^DB\}
         {^IFTWOD
-        altr=0.25d0*((lts(ix1-1,ix2)+two*lts(ix^D)+lts(ix1+1,ix2))*gradT(ix^D,1)+&
-                     (lts(ix1,ix2-1)+two*lts(ix^D)+lts(ix1,ix2+1))*gradT(ix^D,2))
-        block%wextra(ix^D,Tcoff_)=Te(ix^D)*max(one,altr)**0.4d0
+        altr=0.25d0*((lts(ix1-1,ix2)+two*lts(ix^D)+lts(ix1+1,ix2))*bunitvec(1)**2+&
+                     (lts(ix1,ix2-1)+two*lts(ix^D)+lts(ix1,ix2+1))*bunitvec(2)**2)
+        block%wextra(ix^D,Tcoff_)=Te(ix^D)*altr**0.4d0
         }
         {^IFTHREED
-        altr=0.25d0*((lts(ix1-1,ix2,ix3)+two*lts(ix^D)+lts(ix1+1,ix2,ix3))*gradT(ix^D,1)+&
-                     (lts(ix1,ix2-1,ix3)+two*lts(ix^D)+lts(ix1,ix2+1,ix3))*gradT(ix^D,2)+&
-                     (lts(ix1,ix2,ix3-1)+two*lts(ix^D)+lts(ix1,ix2,ix3+1))*gradT(ix^D,3))
-        block%wextra(ix^D,Tcoff_)=Te(ix^D)*max(one,altr)**0.4d0
+        altr=0.25d0*((lts(ix1-1,ix2,ix3)+two*lts(ix^D)+lts(ix1+1,ix2,ix3))*bunitvec(1)**2+&
+                     (lts(ix1,ix2-1,ix3)+two*lts(ix^D)+lts(ix1,ix2+1,ix3))*bunitvec(2)**2+&
+                     (lts(ix1,ix2,ix3-1)+two*lts(ix^D)+lts(ix1,ix2,ix3+1))*bunitvec(3)**2)
+        block%wextra(ix^D,Tcoff_)=Te(ix^D)*altr**0.4d0
         }
      {end do\}
     case(7)
@@ -3937,7 +3965,7 @@ contains
     integer                         :: idimE,idimN
 
     if(.not.allocated(vcts%vbarC)) then
-      allocate(vcts%vbarC(ixI^S,1:ndir,2))
+      allocate(vcts%vbarC(ixI^S,1:ndir,2),vcts%vbarLC(ixI^S,1:ndir,2),vcts%vbarRC(ixI^S,1:ndir,2))
       allocate(vcts%cbarmin(ixI^S,1:ndim),vcts%cbarmax(ixI^S,1:ndim))
     end if
     ! Store magnitude of characteristics
@@ -3952,12 +3980,16 @@ contains
     idimN=mod(idim,ndir)+1 ! 'Next' direction
     idimE=mod(idim+1,ndir)+1 ! Electric field direction
     ! Store velocities
-    vcts%vbarC(ixO^S,idim,1)=(vcts%cbarmax(ixO^S,idim)*wLp(ixO^S,mom(idimN)) &
-         +vcts%cbarmin(ixO^S,idim)*wRp(ixO^S,mom(idimN)))&
+    vcts%vbarLC(ixO^S,idim,1)=wLp(ixO^S,mom(idimN))
+    vcts%vbarRC(ixO^S,idim,1)=wRp(ixO^S,mom(idimN))
+    vcts%vbarC(ixO^S,idim,1)=(vcts%cbarmax(ixO^S,idim)*vcts%vbarLC(ixO^S,idim,1) &
+         +vcts%cbarmin(ixO^S,idim)*vcts%vbarRC(ixO^S,idim,1))&
         /(vcts%cbarmax(ixO^S,idim)+vcts%cbarmin(ixO^S,idim))
 
-    vcts%vbarC(ixO^S,idim,2)=(vcts%cbarmax(ixO^S,idim)*wLp(ixO^S,mom(idimE)) &
-         +vcts%cbarmin(ixO^S,idim)*wRp(ixO^S,mom(idimE)))&
+    vcts%vbarLC(ixO^S,idim,2)=wLp(ixO^S,mom(idimE))
+    vcts%vbarRC(ixO^S,idim,2)=wRp(ixO^S,mom(idimE))
+    vcts%vbarC(ixO^S,idim,2)=(vcts%cbarmax(ixO^S,idim)*vcts%vbarLC(ixO^S,idim,2) &
+         +vcts%cbarmin(ixO^S,idim)*vcts%vbarRC(ixO^S,idim,2))&
         /(vcts%cbarmax(ixO^S,idim)+vcts%cbarmin(ixO^S,idim))
 
   end subroutine mhd_get_ct_velocity_hll
@@ -7033,7 +7065,7 @@ contains
         end if
         if(mhd_glm) w(ix^D,br_)=w(ix^D,br_)+wprim(ix^D,psi_)*invr
      {end do\}
-    case (spherical,yinyang)
+    case (spherical)
      {do ix^DB=ixOmin^DB,ixOmax^DB\}
         ! include dt in invr, invr is always used with qdt
         if(local_timestep) then
@@ -7197,7 +7229,7 @@ contains
         end if
         if(mhd_glm) w(ix^D,br_)=w(ix^D,br_)+wprim(ix^D,psi_)*invr
      {end do\}
-    case (spherical,yinyang)
+    case (spherical)
      {do ix^DB=ixOmin^DB,ixOmax^DB\}
         ! include dt in invr, invr is always used with qdt
         if(local_timestep) then
@@ -7379,7 +7411,7 @@ contains
         end if
         if(mhd_glm) w(ix^D,br_)=w(ix^D,br_)+wprim(ix^D,psi_)*invr
      {end do\}
-    case (spherical,yinyang)
+    case (spherical)
      {do ix^DB=ixOmin^DB,ixOmax^DB\}
         ! include dt in invr, invr is always used with qdt
         if(local_timestep) then
@@ -7638,7 +7670,6 @@ contains
     block=>ps(igrid)
     ^D&dxlevel(^D)=rnode(rpdx^D_,igrid);
     do idims=1,ndim
-       if(yinyang_enabled.and.idims>1) cycle
        ! to avoid using as yet unknown corner info in more than 1D, we
        ! fill only interior mesh ranges of the ghost cell ranges at first,
        ! and progressively enlarge the ranges to include corners later
@@ -8567,18 +8598,6 @@ contains
   !> update faces
   subroutine mhd_update_faces_hll(ixI^L,ixO^L,qt,qdt,wp,fC,fE,sCT,s,vcts)
     use mod_global_parameters
-    integer,intent(in) :: ixI^L,ixO^L
-    double precision,intent(in) :: qt,qdt,wp(ixI^S,nw),fC(ixI^S,nwflux,ndim)
-    double precision,intent(inout) :: fE(ixI^S,sdim:3)
-    type(state) :: sCT,s
-    type(ct_velocity) :: vcts
-    call mhd_get_ct_edges_hll(ixI^L,ixO^L,qt,qdt,wp,fC,fE,sCT,s,vcts)
-    call mhd_apply_ct_edges_hll(ixI^L,ixO^L,fE,s)
-  end subroutine mhd_update_faces_hll
-
-  subroutine mhd_get_ct_edges_hll(ixI^L,ixO^L,qt,qdt,wp,fC,fE,sCT,s,vcts)
-    use mod_global_parameters
-    use mod_limiter, only: limiter_minmod
     use mod_usr_methods
     use mod_constrained_transport
 
@@ -8598,6 +8617,7 @@ contains
     double precision                   :: btilR(ixI^S,ndim)
     double precision                   :: cp(ixI^S,2)
     double precision                   :: cm(ixI^S,2)
+    double precision                   :: circ(ixI^S,1:ndim)
     ! non-ideal electric field on cell edges
     double precision, dimension(ixI^S,sdim:3) :: E_resi, E_ambi
     integer                            :: hxC^L,ixC^L,ixCp^L,jxC^L,ixCm^L
@@ -8642,36 +8662,28 @@ contains
       jxC^L=ixC^L+kr(idim1,^D);
       ixCp^L=ixC^L+kr(idim2,^D);
 
-      if(type_limiter(block%level)==limiter_minmod.and..not.B0field) then
-        call reconstruct_edge_pair(ixI^L,ixC^L,idim2,vbarC(ixI^S,idim1,1),bfacesCT(ixI^S,idim1), &
-          vtilL(ixI^S,2),vtilR(ixI^S,2),btilL(ixI^S,idim1),btilR(ixI^S,idim1))
-        call reconstruct_edge_pair(ixI^L,ixC^L,idim1,vbarC(ixI^S,idim2,2),bfacesCT(ixI^S,idim2), &
-          vtilL(ixI^S,1),vtilR(ixI^S,1),btilL(ixI^S,idim2),btilR(ixI^S,idim2))
+      ! Reconstruct transverse transport velocities
+      call reconstruct(ixI^L,ixC^L,idim2,vbarC(ixI^S,idim1,1),&
+               vtilL(ixI^S,2),vtilR(ixI^S,2))
+
+      call reconstruct(ixI^L,ixC^L,idim1,vbarC(ixI^S,idim2,2),&
+               vtilL(ixI^S,1),vtilR(ixI^S,1))
+
+      ! Reconstruct magnetic fields
+      ! Eventhough the arrays are larger, reconstruct works with
+      ! the limits ixG.
+      if(B0field) then
+        bfacetot(ixI^S,idim1)=bfacesCT(ixI^S,idim1)+block%B0(ixI^S,idim1,idim1)
+        bfacetot(ixI^S,idim2)=bfacesCT(ixI^S,idim2)+block%B0(ixI^S,idim2,idim2)
       else
-        ! Reconstruct transverse transport velocities
-        call reconstruct(ixI^L,ixC^L,idim2,vbarC(ixI^S,idim1,1),&
-                 vtilL(ixI^S,2),vtilR(ixI^S,2))
-
-        call reconstruct(ixI^L,ixC^L,idim1,vbarC(ixI^S,idim2,2),&
-                 vtilL(ixI^S,1),vtilR(ixI^S,1))
-
-        ! Reconstruct magnetic fields
-        ! Eventhough the arrays are larger, reconstruct works with
-        ! the limits ixG.
-        if(B0field) then
-          bfacetot(ixI^S,idim1)=bfacesCT(ixI^S,idim1)+block%B0(ixI^S,idim1,idim1)
-          bfacetot(ixI^S,idim2)=bfacesCT(ixI^S,idim2)+block%B0(ixI^S,idim2,idim2)
-        else
-          bfacetot(ixI^S,idim1)=bfacesCT(ixI^S,idim1)
-          bfacetot(ixI^S,idim2)=bfacesCT(ixI^S,idim2)
-        end if
-        call reconstruct(ixI^L,ixC^L,idim2,bfacetot(ixI^S,idim1),&
-                 btilL(ixI^S,idim1),btilR(ixI^S,idim1))
-
-        call reconstruct(ixI^L,ixC^L,idim1,bfacetot(ixI^S,idim2),&
-                 btilL(ixI^S,idim2),btilR(ixI^S,idim2))
-
+        bfacetot(ixI^S,idim1)=bfacesCT(ixI^S,idim1)
+        bfacetot(ixI^S,idim2)=bfacesCT(ixI^S,idim2)
       end if
+      call reconstruct(ixI^L,ixC^L,idim2,bfacetot(ixI^S,idim1),&
+               btilL(ixI^S,idim1),btilR(ixI^S,idim1))
+
+      call reconstruct(ixI^L,ixC^L,idim1,bfacetot(ixI^S,idim2),&
+               btilL(ixI^S,idim2),btilR(ixI^S,idim2))
 
       ! Take the maximum characteristic
 
@@ -8711,49 +8723,6 @@ contains
     if(associated(usr_set_electric_field)) &
       call usr_set_electric_field(ixI^L,ixO^L,qt,qdt,fE,sCT)
 
-    end associate
-  end subroutine mhd_get_ct_edges_hll
-
-  ! Both inputs are reconstructed on the same stencil. The staggered field
-  ! section retains its strides because its parent includes extra face planes.
-  subroutine reconstruct_edge_pair(ixI^L,ixC^L,dir,v,b,vl,vr,bl,br)
-    use mod_global_parameters, only: kr,half,one,zero
-    integer,intent(in) :: ixI^L,ixC^L,dir
-    double precision,intent(in) :: v(ixI^S),b({ixImin^D:|,})
-    double precision,intent(out) :: vl(ixI^S),vr(ixI^S),bl(ixI^S),br(ixI^S)
-    integer :: ix^D,h^D
-    double precision :: left,mid,right
-    h^D=kr(dir,^D);
-    {do ix^DB=ixCmin^DB,ixCmax^DB\}
-      left=v(ix^D)-v(ix^D-h^D)
-      mid=v(ix^D+h^D)-v(ix^D)
-      right=v(ix^D+2*h^D)-v(ix^D+h^D)
-      vl(ix^D)=v(ix^D)+half*edge_minmod(mid,left)
-      vr(ix^D)=v(ix^D+h^D)-half*edge_minmod(right,mid)
-      left=b(ix^D)-b(ix^D-h^D)
-      mid=b(ix^D+h^D)-b(ix^D)
-      right=b(ix^D+2*h^D)-b(ix^D+h^D)
-      bl(ix^D)=b(ix^D)+half*edge_minmod(mid,left)
-      br(ix^D)=b(ix^D+h^D)-half*edge_minmod(right,mid)
-    {end do\}
-  contains
-    pure double precision function edge_minmod(forward,backward)
-      double precision,intent(in) :: forward,backward
-      double precision :: sgn
-      sgn=sign(one,forward)
-      edge_minmod=sgn*max(zero,min(abs(forward),sgn*backward))
-    end function
-  end subroutine reconstruct_edge_pair
-
-
-  subroutine mhd_apply_ct_edges_hll(ixI^L,ixO^L,fE,s)
-    use mod_global_parameters
-    integer,intent(in) :: ixI^L,ixO^L
-    double precision,intent(in) :: fE(ixI^S,sdim:3)
-    type(state) :: s
-    double precision :: circ(ixI^S,ndim)
-    integer :: ixC^L,hxC^L,idim1,idim2,idir,ix^D
-    associate(bfaces=>s%ws)
     circ(ixI^S,1:ndim)=zero
 
     ! Calculate circulation on each face: interal(fE dot dl)
@@ -8783,7 +8752,7 @@ contains
     end do
 
     end associate
-  end subroutine mhd_apply_ct_edges_hll
+  end subroutine mhd_update_faces_hll
 
   !> calculate eta J at cell edges
   subroutine get_resistive_electric_field(ixI^L,ixO^L,wp,sCT,s,jce)
@@ -8890,34 +8859,6 @@ contains
   end subroutine get_ambipolar_electric_field
 
   !> calculate cell-center values from face-center values
-  ! Explicit CT synchronization: active cells retain total energy; ghost cells
-  ! may retain thermal energy by compensating only the magnetic-energy change.
-  ! No floor or primitive conversion is applied, and existing CT paths are unchanged.
-  subroutine mhd_ct_sync_center(ixO^L,s,keep_pressure)
-    use mod_global_parameters
-    integer,intent(in) :: ixO^L
-    type(state),intent(inout) :: s
-    logical,intent(in) :: keep_pressure
-    double precision :: oldb(ixO^S,ndir),delta
-    integer :: ix^D
-    ! Internal energy is independent of the magnetic field in active and ghost cells.
-    if(mhd_internal_e.and..not.B0field.and..not.mhd_semirelativistic) then
-      call mhd_face_to_center(ixO^L,s)
-      return
-    end if
-    if(B0field.or.mhd_semirelativistic.or..not.total_energy) &
-      call mpistop('CT energy sync requires unsplit classical total-energy MHD')
-    if(keep_pressure) oldb(ixO^S,:)=s%w(ixO^S,mag(:))
-    call mhd_face_to_center(ixO^L,s)
-    if(keep_pressure) then
-      {do ix^DB=ixOmin^DB,ixOmax^DB\}
-        delta=zero
-        {^C& delta=delta+half*(s%w(ix^D,mag(^C))-oldb(ix^D,^C))*(s%w(ix^D,mag(^C))+oldb(ix^D,^C))\}
-        s%w(ix^D,e_)=s%w(ix^D,e_)+delta
-      {end do\}
-    end if
-  end subroutine mhd_ct_sync_center
-
   subroutine mhd_face_to_center(ixO^L,s)
     use mod_global_parameters
     ! Non-staggered interpolation range

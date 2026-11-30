@@ -1,0 +1,55 @@
+&filelist
+ base_filename='relax'
+ saveprim=.true.
+/
+&savelist
+ itsave(1,1)=0
+ itsave(1,2)=0
+ dtsave_log=0.5d0
+ dtsave_dat=0.1d0
+/
+&stoplist
+ time_max=4.d0
+/
+&methodlist
+ time_stepper='threestep'
+ flux_scheme=20*'hllc'
+ limiter=20*'minmod'
+/
+&boundlist
+ typeboundary_min1=3*'special'
+ typeboundary_max1=3*'special'
+/
+&meshlist
+ xprobmin1=0.0183173954979906d0
+ xprobmax1=6.8279972598421148d0
+ domain_nx1=2048
+ block_nx1=64
+ refine_max_level=1
+/
+&paramlist
+ courantpar=0.4d0
+/
+&hd_list
+ hd_energy=.true.
+ hd_gravity=.true.
+ hd_well_balanced=.true.
+ hd_thermal_conduction=.true.
+ hd_radiative_cooling=.true.
+/
+&eos_list
+ eos_type='FI'
+ He_abundance=0.1d0
+/
+&usr_list
+ perturbation=0d0
+ profile_file='../inputs/compact_leg.csv'
+/
+&rc_list
+ coolcurve='cloudy_solar'
+ rad_modify=.false.
+ rad_modify_sym=.true.
+ rad_cut_hgt=3.0d0
+ rad_cut_dey=0.7d0
+ Tfix=.false.
+/

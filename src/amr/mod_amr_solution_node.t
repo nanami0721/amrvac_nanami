@@ -491,7 +491,7 @@ contains
         psc(igrid)%dvolume(ixCoG^S)= exp_factor_primitive_coarse(ixCoG^S)
         psc(igrid)%ds(ixCoG^S,1)=psc(igrid)%dx(ixCoG^S,1)
         }
-      case (spherical,yinyang)
+      case (spherical)
         ps(igrid)%dvolume(ixGext^S)=(xext(ixGext^S,1)**2 &
                                   +ps(igrid)%dx(ixGext^S,1)**2/12.0d0)*&
                 ps(igrid)%dx(ixGext^S,1){^NOONED &
@@ -758,6 +758,7 @@ contains
     deallocate(s%dx,s%ds,s%dsC)
     deallocate(s%dvolume)
     deallocate(s%surfaceC,s%surface)
+    deallocate(s%is_physical_boundary)
     nullify(s%x,s%dx,s%ds,s%dsC,s%dvolume,s%surfaceC,s%surface)
     nullify(s%is_physical_boundary)
     if(B0fieldAllocCoarse) nullify(s%B0)

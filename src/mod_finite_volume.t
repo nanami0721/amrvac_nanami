@@ -114,35 +114,7 @@ contains
 
   !> finite volume method
   subroutine finite_volume(method,qdt,dtfactor,ixI^L,ixO^L,idims^LIM, &
-       qtC,sCT,qt,snew,fC,fE,dxs,x,ct_phase,ct_work,ct_primitive)
-    use mod_global_parameters
-    integer, optional, intent(in) :: ct_phase
-    integer, intent(in)                                   :: method
-    double precision, intent(in)                          :: qdt, dtfactor, qtC, qt, dxs(ndim)
-    integer, intent(in)                                   :: ixI^L, ixO^L, idims^LIM
-    double precision, dimension(ixI^S,1:ndim), intent(in) :: x
-    double precision, dimension(ixI^S,1:nwflux,1:ndim)    :: fC
-    double precision, dimension(ixI^S,sdim:3)             :: fE
-    type(state)                                           :: sCT, snew
-
-    type(ct_velocity), optional, target, intent(inout) :: ct_work
-    double precision, optional, intent(inout) :: ct_primitive(ixI^S,1:nw)
-    double precision :: local_primitive(ixI^S,1:nw)
-    logical :: reuse_primitive
-
-    if(present(ct_primitive)) then
-      reuse_primitive=.false.
-      if(present(ct_phase)) reuse_primitive=ct_phase==ct_stage_apply
-      call finite_volume_kernel(method,qdt,dtfactor,ixI^L,ixO^L,idims^LIM, &
-           qtC,sCT,qt,snew,fC,fE,dxs,x,ct_phase,ct_work,ct_primitive,reuse_primitive)
-    else
-      call finite_volume_kernel(method,qdt,dtfactor,ixI^L,ixO^L,idims^LIM, &
-           qtC,sCT,qt,snew,fC,fE,dxs,x,ct_phase,ct_work,local_primitive,.false.)
-    end if
-  end subroutine finite_volume
-
-  subroutine finite_volume_kernel(method,qdt,dtfactor,ixI^L,ixO^L,idims^LIM, &
-       qtC,sCT,qt,snew,fC,fE,dxs,x,ct_phase,ct_work,wprim,reuse_primitive)
+       qtC,sCT,qt,snew,fC,fE,dxs,x)
     use mod_physics
     use mod_variables
     use mod_global_parameters
@@ -152,8 +124,6 @@ contains
     use mod_usr_methods
     use mod_comm_lib, only: mpistop
 
-    integer, optional, intent(in) :: ct_phase
-    integer :: phase
     integer, intent(in)                                   :: method
     double precision, intent(in)                          :: qdt, dtfactor, qtC, qt, dxs(ndim)
     integer, intent(in)                                   :: ixI^L, ixO^L, idims^LIM
@@ -163,8 +133,7 @@ contains
     type(state)                                           :: sCT, snew
 
     ! primitive w at cell center
-    logical, intent(in) :: reuse_primitive
-    double precision, intent(inout) :: wprim(ixI^S,1:nw)
+    double precision, dimension(ixI^S,1:nw) :: wprim
     !> primitive w^n, used only for the slopes in the VAC-type MUSCL-Hancock corrector
     double precision, dimension(ixI^S,1:nw) :: wprim_lim
     logical :: lim_old
@@ -185,16 +154,8 @@ contains
     !> undivided divergence of v at the interface, for the B19 diffusive flux
     double precision, dimension(ixI^S) :: divvC
     logical :: active=.false., need_hd_mom_flux=.false.
-    type(ct_velocity), optional, target, intent(inout) :: ct_work
-    type(ct_velocity), target :: local_vcts
-    type(ct_velocity), pointer :: vcts
+    type(ct_velocity) :: vcts
 
-    vcts => local_vcts
-    if(present(ct_work)) vcts => ct_work
-
-    phase=ct_stage_full
-    if(present(ct_phase)) phase=ct_phase
-    if(phase<ct_stage_full.or.phase>ct_stage_apply) call mpistop('invalid CT stage phase')
     associate(wCT=>sCT%w, wnew=>snew%w)
 
     ! The flux calculation contracts by one in the idims direction it is applied.
@@ -208,11 +169,8 @@ contains
 
     if(phys_hd_mom_conserve_fix) need_hd_mom_flux = levmax>levmin
 
-    if(.not.reuse_primitive) then
-      wprim=wCT
-      call phys_to_primitive(ixI^L,ixI^L,wprim,x)
-    end if
-    if(phase/=ct_stage_apply) then
+    wprim=wCT
+    call phys_to_primitive(ixI^L,ixI^L,wprim,x)
     ! typelimited='previous' (VAC): in the corrector of the Predictor_Corrector stepper with a
     ! Hancock predictor, take cell centres from wCT = w^{n+1/2} but the limited slopes from
     ! w^n, which snew%w still holds here.  Only for the slope limiters (minmod ... cada3).
@@ -367,17 +325,8 @@ contains
        end if
 
     end do ! Next idims
-    end if ! fluxes are already available on the apply pass
     b0i=0
-    if(phase==ct_stage_prepare) then
-      if(.not.associated(phys_get_ct_edges)) call mpistop('CT edge-generation API unavailable')
-      call phys_get_ct_edges(ixI^L,ixO^L,qt,qdt,wprim,fC,fE,sCT,snew,vcts)
-      return
-    else if(phase==ct_stage_apply) then
-      call phys_apply_ct_edges(ixI^L,ixO^L,fE,snew)
-    else
-      if(stagger_grid) call phys_update_faces(ixI^L,ixO^L,qt,qdt,wprim,fC,fE,sCT,snew,vcts)
-    end if
+    if(stagger_grid) call phys_update_faces(ixI^L,ixO^L,qt,qdt,wprim,fC,fE,sCT,snew,vcts)
     if(slab_uniform) then
       if(local_timestep) then
         dxinv(1:ndim)=-dtfactor/dxs(1:ndim)
@@ -473,15 +422,9 @@ contains
        end if
     end if
  
-    if(associated(usr_fv_stage_diagnostic)) &
-      call usr_fv_stage_diagnostic(fv_before_sources,qdt,ixI^L,ixO^L,idims^LIM,fC,wCT,wnew,x)
-
     call addsource2(qdt*dble(idimsmax-idimsmin+1)/dble(ndim),& 
          dtfactor*dble(idimsmax-idimsmin+1)/dble(ndim),&
          ixI^L,ixO^L,1,nw,qtC,wCT,wprim,qt,wnew,x,.false.,active)
-    if(associated(usr_fv_stage_diagnostic)) &
-      call usr_fv_stage_diagnostic(fv_after_sources,qdt,ixI^L,ixO^L,idims^LIM,fC,wCT,wnew,x)
-
 
   end associate
   contains
@@ -1262,7 +1205,7 @@ contains
 
     end subroutine get_hlld2_modif_c
 
-  end subroutine finite_volume_kernel
+  end subroutine finite_volume
 
   !> Determine the upwinded wLC(ixL) and wRC(ixR) from w.
   !> the wCT is only used when PPM is exploited.
