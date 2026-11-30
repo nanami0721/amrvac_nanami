@@ -105,6 +105,67 @@ but affects rapid thermal transients. Check accuracy against a resolved
 parabolic reference; the flux solver and reconstruction also contribute
 numerical diffusion.
 
+## Collisional–collisionless heat flux {#tc-hollweg}
+
+Spherical 2D/3D and Yin–Yang MHD with internal energy can blend the evolved
+field-aligned Spitzer flux with the Hollweg electron heat flux. The energy flux
+normal to a face receives
+\f[
+ F_{{\rm heat},n}
+ = f_S(r) q_\parallel b_n + [1-f_S(r)]\frac{3}{2}\alpha p_e u_n,
+ \qquad
+ f_S(r)=\frac{1}{1+(r/r_H)^2}.
+\f]
+The model uses the blend in equations (8)–(10) of
+[van der Holst et al. (2014)](https://arxiv.org/abs/1311.4093).
+In AMRVAC the single-temperature, fully ionized hydrogen–helium mixture gives
+\f[
+ p_e=p\frac{1+2A_{\rm He}}{2+3A_{\rm He}},
+ \qquad A_{\rm He}=n_{\rm He}/n_{\rm H}.
+\f]
+The finite-volume method evaluates the shared weight at the physical face
+radius. The collisional channel uses the existing parallel relaxation equation
+and its conductivity, optional saturation, and LTRAC cutoff. The output
+variable `q` stores \f$q_\parallel\f$. At a magnetic null the collisional
+face term is zero and the Hollweg term follows the flow.
+
+For a spherical or Yin–Yang setup with a positive inner radius, add the
+following to the corresponding namelists. The radius parameter is in solar
+radii and is converted using the simulation length unit in cgs or SI.
+
+```fortran
+&methodlist
+  flux_scheme = 20*'hll'
+/
+&mhd_list
+  mhd_energy = .true.
+  mhd_internal_e = .true.
+  typedivbfix = 'glm'
+  mhd_hyperbolic_tc = .true.
+  mhd_hollweg_heat_flux = .true.
+  mhd_hollweg_alpha = 1.05d0
+  mhd_hollweg_rh = 5.d0
+/
+&eos_list
+  eos_type = 'FI'
+/
+```
+
+Set the HLL scheme on every active AMR level. Use a global timestep. Optically
+thin radiative cooling and LTRAC (`mhd_trac_type=2`) can be enabled. The
+restriction to parallel hyperbolic conduction also applies when using LTRAC.
+
+HLL and CFL use a common bound on the frozen local principal matrix. It
+includes the modified compressive response, pressure advection by the
+Hollweg term, the thermal relaxation speed, and the variation of field
+direction in the parallel energy flux. The bound can grow near an oblique
+weak field with finite \f$q_\parallel\f$, where the direction is sensitive to
+the magnetic components. It bounds eigenvalue magnitudes. Real characteristic
+speeds are not guaranteed for arbitrary nonequilibrium states of the heat
+flux, especially with a gradient-dependent relaxation time. The GLM cleaning
+speed is shared by both patches in Yin–Yang. It is capped by the CFL limit
+from physical cell lengths and the accepted timestep.
+
 ## Perpendicular hyperbolic conduction {#tc-hyperbolic-perpendicular}
 
 The current MHD implementation adds a new perpendicular channel to the
@@ -148,6 +209,9 @@ All parameters belong to `&mhd_list`.
 | --- | --- | --- |
 | `mhd_hyperbolic_tc` | `.false.` | Enable hyperbolic conduction; requires an energy equation. |
 | `mhd_hyperbolic_tc_sat` | `.false.` | Enable heat-flux saturation. |
+| `mhd_hollweg_heat_flux` | `.false.` | Enable the radial Hollweg heat-flux blend. |
+| `mhd_hollweg_alpha` | `1.05` | Dimensionless nonnegative coefficient of the collisionless term. |
+| `mhd_hollweg_rh` | `5` | Positive transition radius in solar radii. |
 | `mhd_hyperbolic_tc_kappa` | `0` | Zero: Spitzer conductivity. Positive: constant conductivity in code units. |
 | `mhd_hyperbolic_tc_use_perp` | `.false.` | Enable the perpendicular channel in 2D/3D. |
 | `mhd_hyperbolic_tc_perp_mode` | `'fixed_reference'` | Select the closure; the mode alone does not enable the perpendicular channel. |

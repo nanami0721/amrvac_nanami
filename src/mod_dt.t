@@ -16,21 +16,22 @@ contains
   
     integer :: iigrid, igrid, ncycle, ncycle2, ifile, idim
     double precision   :: dtnew, qdtnew, dtmin_mype, factor, dx^D, dxmin^D
-    double precision   :: dtmax, dxmin, cmax_mype
+    double precision   :: dtmax, dxmin, cmax_mype, mesh_rate_mype, local_limits(2), global_limits(2)
     double precision   :: tco_mype, tco_global, Tmax_mype, T_peak
     double precision   :: trac_alfa, trac_dmax, trac_tau, T_bott
     logical :: yy_sts, early_cutoff
     integer, parameter :: niter_print = 2000
   
-    ! TRAC needs fresh per-cell cutoffs even when the timestep is prescribed.
+    ! TRAC and the limited GLM speed need fresh data with a prescribed timestep.
     yy_sts=yinyang_enabled.and.is_sts_initialized()
-    if (dtpar<=zero.or.phys_trac.or.(yy_sts.and.need_global_cmax)) then
+    if (dtpar<=zero.or.phys_trac.or.((yy_sts.or.phys_limit_glm_cmax).and.need_global_cmax)) then
       dtmin_mype  = bigdouble
       cmax_mype   = zero
+      mesh_rate_mype = zero
       tco_mype    = zero
       Tmax_mype   = zero
       !$OMP PARALLEL DO PRIVATE(igrid,qdtnew,dtnew,dx^D) REDUCTION(min:dtmin_mype) &
-      !$OMP& REDUCTION(max:cmax_mype,tco_mype,Tmax_mype)
+      !$OMP& REDUCTION(max:cmax_mype,mesh_rate_mype,tco_mype,Tmax_mype)
       do iigrid=1,igridstail_active; igrid=igrids_active(iigrid);
         dtnew=bigdouble
         dx^D=rnode(rpdx^D_,igrid);
@@ -42,6 +43,10 @@ contains
         call getdt_courant_and_phys(ps(igrid)%w,ixG^LL,ixM^LL,qdtnew,dx^D,ps(igrid)%x,&
              cmax_mype,tco_mype,Tmax_mype)
         dtnew=min(dtnew,qdtnew)
+        if(phys_limit_glm_cmax) then
+          ! Sum inverse physical cell lengths for the multidimensional GLM CFL limit.
+          mesh_rate_mype=max(mesh_rate_mype,maxval((^D&one/block%ds(ixM^T,^D)+)))
+        end if
   
 !        call phys_get_dt(ps(igrid)%w,ixG^LL,ixM^LL,qdtnew,dx^D,ps(igrid)%x)
 !        dtnew=min(dtnew,qdtnew)
@@ -130,8 +135,16 @@ contains
   
     ! global Lax-Friedrich finite difference flux splitting needs fastest wave-speed
     ! so does GLM: 
-    if(need_global_cmax)   call MPI_ALLREDUCE(cmax_mype,  cmax_global,  1,&
-         MPI_DOUBLE_PRECISION,MPI_MAX,MPI_COMM_WORLD,ierrmpi)
+    if(need_global_cmax) then
+      if(phys_limit_glm_cmax) then
+        local_limits=[cmax_mype,mesh_rate_mype]
+        call MPI_ALLREDUCE(local_limits,global_limits,2,MPI_DOUBLE_PRECISION,MPI_MAX,MPI_COMM_WORLD,ierrmpi)
+        cmax_global=global_limits(1)
+        if(dt>zero.and.global_limits(2)>zero) cmax_global=min(cmax_global,courantpar/(dt*global_limits(2)))
+      else
+        call MPI_ALLREDUCE(cmax_mype,cmax_global,1,MPI_DOUBLE_PRECISION,MPI_MAX,MPI_COMM_WORLD,ierrmpi)
+      end if
+    end if
   
     if(phys_trac.and..not.early_cutoff) call finalize_trac_cutoff()
 

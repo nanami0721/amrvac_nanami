@@ -34,6 +34,12 @@ module mod_mhd_phys
   double precision, public                :: mhd_glm_alpha = 0.5d0
   !> Reduced speed of light for semirelativistic MHD: 2% of light speed
   double precision, public, protected     :: mhd_reduced_c = 0.02d0*const_c
+  !> AWSoM radial blend of field-aligned and Hollweg electron heat fluxes
+  logical, public, protected :: mhd_hollweg_heat_flux = .false.
+  double precision, public, protected :: mhd_hollweg_alpha = 1.05d0
+  !> Transition radius in solar radii
+  double precision, public, protected :: mhd_hollweg_rh = 5.d0
+  double precision :: hollweg_radius_code, hollweg_pressure_factor
   !> The thermal conductivity kappa in hyperbolic thermal conduction
   double precision, public                :: mhd_hyperbolic_tc_kappa = 0.d0
   !> Relative perpendicular hyperbolic-TC coefficient in fixed/strong-field limit:
@@ -334,6 +340,7 @@ contains
       mhd_hydrodynamic_e, mhd_trac, mhd_trac_type, mhd_trac_mask, mhd_trac_finegrid, &
       mhd_trac_delta, mhd_cak_force, &
       mhd_hyperbolic_tc, mhd_hyperbolic_tc_sat, mhd_hyperbolic_tc_kappa, &
+      mhd_hollweg_heat_flux, mhd_hollweg_alpha, mhd_hollweg_rh, &
       mhd_hyperbolic_tc_use_perp, mhd_hyperbolic_tc_perp_mode, &
       mhd_hyperbolic_tc_kappa_perp_factor, mhd_hyperbolic_tc_Bmin, &
       mhd_hyperbolic_tc_coulomb_log, &
@@ -396,6 +403,13 @@ contains
 
     call mhd_read_params(par_files)
     if(mhd_uawsom_height_dim < 0) mhd_uawsom_height_dim=ndim
+    if(mhd_hollweg_heat_flux) then
+      if(.not.mhd_energy.or..not.mhd_internal_e.or.mhd_hydrodynamic_e) &
+        call mpistop('Hollweg heat flux requires mhd_energy=T and mhd_internal_e=T only')
+      if(has_equi_rho_and_p) call mpistop('Hollweg heat flux excludes equilibrium density and pressure splitting')
+      if(.not.mhd_hyperbolic_tc.or.mhd_hyperbolic_tc_use_perp.or.mhd_thermal_conduction) &
+        call mpistop('Hollweg heat flux requires parallel-only hyperbolic thermal conduction')
+    end if
 
     if(mhd_internal_e) then
       if(mhd_hydrodynamic_e) then
@@ -1476,8 +1490,9 @@ contains
   subroutine mhd_check_params
     use mod_global_parameters
     use mod_usr_methods
-    use mod_geometry, only: coordinate, Cartesian
+    use mod_geometry, only: coordinate, Cartesian, spherical, yinyang
     use mod_convert, only: add_convert_method
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     use mod_particles, only: particles_init, particles_eta, particles_etah
     use mod_particles, only: npayload,nusrpayload, &
                 ngridvars,num_particles,physics_type_particles
@@ -1485,6 +1500,44 @@ contains
 
     double precision :: a,b,Xfrac,Yfrac
     integer :: yy_adjust_local,yy_adjust_global
+
+    if(mhd_hollweg_heat_flux) then
+      if(coordinate/=spherical.and.coordinate/=yinyang) &
+        call mpistop('Hollweg heat flux requires spherical or Yin-Yang coordinates')
+      if(type_divb/=divb_glm.or.yy_ct_experimental.or.stagger_grid) &
+        call mpistop("Hollweg heat flux requires typedivbfix='glm'")
+      phys_limit_glm_cmax=.true.
+      if(any(flux_method(1:refine_max_level)/=fs_hll)) &
+        call mpistop("Hollweg heat flux requires flux_scheme='hll' on all active levels")
+      if(t_stepper==twostep.and.t_integrator==Predictor_Corrector) then
+        if(any(typepred1(1:refine_max_level)/=fs_hll)) &
+          call mpistop('Hollweg heat flux requires an HLL predictor')
+      end if
+      if(trim(eos%eos_type)/='FI'.or..not.ieee_is_finite(eos%gamma).or.eos%gamma<=1.d0) &
+        call mpistop("Hollweg heat flux requires eos_type='FI' and gamma>1")
+      if(.not.ieee_is_finite(eos%He_abundance).or.eos%He_abundance<0.d0) &
+        call mpistop('Hollweg heat flux requires a finite nonnegative He_abundance')
+      if(B0field.or.mhd_hall.or.mhd_semirelativistic.or. &
+         mhd_uawsom.or.mhd_radiation_fld.or.mhd_magnetofriction) &
+        call mpistop('Unsupported MHD option with Hollweg heat flux')
+      if(mhd_trac.and.mhd_trac_type/=2) call mpistop('Hollweg heat flux supports LTRAC (mhd_trac_type=2)')
+      if(local_timestep) call mpistop('Hollweg heat flux requires a global timestep')
+      if(.not.ieee_is_finite(mhd_hollweg_rh).or.mhd_hollweg_rh<=0.d0) &
+        call mpistop('mhd_hollweg_rh must be positive and finite')
+      if(.not.ieee_is_finite(mhd_hollweg_alpha).or.mhd_hollweg_alpha<0.d0) &
+        call mpistop('mhd_hollweg_alpha must be nonnegative and finite')
+      if(.not.ieee_is_finite(unit_length).or.unit_length<=0.d0.or.xprobmin1<=0.d0) &
+        call mpistop('Hollweg heat flux requires a positive radial domain and length unit')
+      hollweg_radius_code=mhd_hollweg_rh*((const_RSun*merge(1.d-2,1.d0,SI_unit))/unit_length)
+      if(.not.ieee_is_finite(hollweg_radius_code).or.hollweg_radius_code<=0.d0) &
+        call mpistop('Invalid Hollweg transition radius in code units')
+      if(.not.ieee_is_finite(mhd_hyperbolic_tc_kappa).or.mhd_hyperbolic_tc_kappa<=0.d0) &
+        call mpistop('Hollweg heat flux requires a positive finite thermal conductivity')
+      if(.not.ieee_is_finite(courantpar).or.courantpar<=0.d0) &
+        call mpistop('Hollweg heat flux requires a positive finite courantpar')
+      hollweg_pressure_factor=(1.5d0*(1.d0+2.d0*eos%He_abundance)/ &
+        (2.d0+3.d0*eos%He_abundance))*mhd_hollweg_alpha
+    end if
 
     if(yinyang_enabled) then
       ! Radial divB closure needs angular ghosts before its derivative stencil.
@@ -1684,6 +1737,11 @@ contains
            write(*,*)'    mhd_radiation_fld=',mhd_radiation_fld
            write(*,*)'    mhd_thermal_conduction=',mhd_thermal_conduction
            write(*,*)'    mhd_hyperbolic_tc=',mhd_hyperbolic_tc
+           if(mhd_hollweg_heat_flux) then
+             write(*,*)'    mhd_hollweg_heat_flux=',mhd_hollweg_heat_flux
+             write(*,*)'    mhd_hollweg_alpha=',mhd_hollweg_alpha
+             write(*,*)'    mhd_hollweg_rh (solar radii)=',mhd_hollweg_rh
+           end if
            write(*,*)'    mhd_trac=',mhd_trac
            write(*,*)'    mhd_hall=',mhd_hall
            write(*,*)'    mhd_ambipolar=',mhd_ambipolar
@@ -3101,6 +3159,76 @@ contains
    {end do\}
   end subroutine mhd_uawsom_get_signal_speed
 
+  !> AWSoM weights f = 1/(1+(r/r_h)^2) and 1-f.
+  pure subroutine mhd_hollweg_weights(radius, collisional, collisionless)
+    double precision, intent(in) :: radius
+    double precision, intent(out) :: collisional, collisionless
+    double precision :: abs_radius, ratio_squared
+
+    ! Divide the smaller radius by the larger to bound the intermediate.
+    abs_radius=abs(radius)
+    if(abs_radius<=hollweg_radius_code) then
+      ratio_squared=(abs_radius/hollweg_radius_code)**2
+      collisional=1.d0/(1.d0+ratio_squared)
+      collisionless=ratio_squared*collisional
+    else
+      ratio_squared=(hollweg_radius_code/abs_radius)**2
+      collisionless=1.d0/(1.d0+ratio_squared)
+      collisional=ratio_squared*collisionless
+    end if
+  end subroutine mhd_hollweg_weights
+
+  !> Upper bound on the absolute principal wave speeds of the coupled system.
+  !> The normal B and psi subsystem is solved independently by GLM.
+  pure function mhd_hollweg_signal(rho, pressure, velocity, B, qpar, idim, collisional, collisionless) result(speed)
+    use mod_global_parameters, only: courantpar
+    double precision, intent(in) :: rho, pressure, velocity, B(:), qpar, collisional, collisionless
+    integer, intent(in) :: idim
+    double precision :: speed, pressure_per_rho, beta, gamma_eff, cs2, va2, va_normal2, fast2
+    double precision :: bunit(^NC), magnetic_scale, norm_scaled, normal_direction, thermal_speed, orientation_speed
+    double precision :: relaxation_factor, saturation_flux
+
+    pressure_per_rho=pressure/rho
+    beta=eos%gamma_minus_1*hollweg_pressure_factor*collisionless
+    gamma_eff=eos%gamma+beta
+    cs2=gamma_eff*pressure_per_rho
+    va2=(^C&b(^C)**2+)/rho
+    va_normal2=B(idim)**2/rho
+    fast2=cs2+va2
+    speed=abs(velocity)+sqrt(0.5d0*(fast2+sqrt(max(0.d0,fast2**2-4.d0*cs2*va_normal2))))
+
+    ! The Hollweg pressure advection acts on both density and temperature
+    ! perturbations in the acoustic energy norm.
+    speed=speed+abs(beta*velocity)*sqrt(1.d0+1.d0/(gamma_eff-1.d0))
+    magnetic_scale=maxval(abs(B))
+    if(magnetic_scale==0.d0) return
+
+    bunit=B_unit_vector(B)
+    normal_direction=abs(bunit(idim))
+    if(normal_direction==0.d0.or.collisional==0.d0) return
+    ! The existing relaxation time bounds kappa_eff/(tau*rho*R) from above.
+    ! Use the *unmodified* fast speed cap of that relaxation, including when
+    ! the actual local kappa_eff has been limited by saturation or LTRAC.
+    relaxation_factor=1.d0
+    if(mhd_hyperbolic_tc_sat) then
+      ! When tau is proportional to the saturated conductivity, differentiating
+      ! qpar/tau gives an extra qpar*sign(b.grad(T))/q_sat in the principal term.
+      saturation_flux=1.5d0*pressure*sqrt(pressure_per_rho)
+      relaxation_factor=relaxation_factor+abs(qpar)/saturation_flux
+    end if
+    thermal_speed=sqrt(collisional*relaxation_factor*(eos%gamma*pressure_per_rho+va2))* &
+      normal_direction/courantpar
+    ! qpar*d(b_n)/d(B_t) is a pressure-row perturbation. The GLM solve
+    ! supplies a single B_n, so only the derivatives in B_t enter this block.
+    speed=speed+thermal_speed
+    bunit(idim)=0.d0
+    orientation_speed=collisional*eos%gamma_minus_1*normal_direction*sqrt(^C&bunit(^C)**2+)
+    if(orientation_speed>0.d0.and.qpar/=0.d0) then
+      norm_scaled=sqrt(^C&(B(^C)/magnetic_scale)**2+)
+      speed=speed+(orientation_speed*abs(qpar)/(norm_scaled*sqrt((gamma_eff-1.d0)*pressure)))/magnetic_scale
+    end if
+  end function mhd_hollweg_signal
+
   !> Calculate cmax_idim=csound+abs(v_idim) within ixO^L
   subroutine mhd_get_cmax_origin(w,x,ixI^L,ixO^L,idim,cmax)
     use mod_global_parameters
@@ -3111,7 +3239,27 @@ contains
 
     double precision :: rho, inv_rho, cfast2, AvMinCs2, b2, kmax
     double precision :: cs2(ixI^S)
+    double precision :: radius, half_dr, collisional, collisionless, cmax_other_face
     integer :: ix^D
+
+    if(mhd_hollweg_heat_flux) then
+     {do ix^DB=ixOmin^DB,ixOmax^DB\}
+        radius=x(ix^D,1)
+        ! Angular faces have the same radius as the cell center.
+        half_dr=0.d0
+        if(idim==1) half_dr=0.5d0*block%dx(ix^D,1)
+        call mhd_hollweg_weights(radius+half_dr,collisional,collisionless)
+        cmax(ix^D)=mhd_hollweg_signal(w(ix^D,rho_),w(ix^D,p_),w(ix^D,mom(idim)), &
+          w(ix^D,mag(1:ndir)),w(ix^D,qpar_),idim,collisional,collisionless)
+        if(idim==1) then
+          call mhd_hollweg_weights(radius-half_dr,collisional,collisionless)
+          cmax_other_face=mhd_hollweg_signal(w(ix^D,rho_),w(ix^D,p_),w(ix^D,mom(idim)), &
+            w(ix^D,mag(1:ndir)),w(ix^D,qpar_),idim,collisional,collisionless)
+          cmax(ix^D)=max(cmax(ix^D),cmax_other_face)
+        end if
+     {end do\}
+      return
+    end if
 
     if(mhd_uawsom) then
       call mhd_uawsom_get_signal_speed(w,x,ixI^L,ixO^L,idim,cmax(ixO^S))
@@ -3650,7 +3798,24 @@ contains
     double precision :: wmean(ixI^S,nw), csoundL(ixO^S), csoundR(ixO^S)
     !!double precision :: invtaucL(ixI^S),invtaucR(ixI^S),invtauc
     double precision :: umean, dmean, tmp1, tmp2, tmp3
+    double precision :: radius, collisional, collisionless, speed_left, speed_right
     integer :: ix^D
+
+    if(mhd_hollweg_heat_flux) then
+     {do ix^DB=ixOmin^DB,ixOmax^DB\}
+        radius=x(ix^D,1)
+        if(idim==1) radius=radius+0.5d0*block%dx(ix^D,1)
+        call mhd_hollweg_weights(radius,collisional,collisionless)
+        speed_left=mhd_hollweg_signal(wLp(ix^D,rho_),wLp(ix^D,p_),wLp(ix^D,mom(idim)), &
+          wLp(ix^D,mag(1:ndir)),wLp(ix^D,qpar_),idim,collisional,collisionless)
+        speed_right=mhd_hollweg_signal(wRp(ix^D,rho_),wRp(ix^D,p_),wRp(ix^D,mom(idim)), &
+          wRp(ix^D,mag(1:ndir)),wRp(ix^D,qpar_),idim,collisional,collisionless)
+        cmax(ix^D,1)=max(speed_left,speed_right)
+        if(H_correction) cmax(ix^D,1)=max(cmax(ix^D,1),Hspeed(ix^D,1))
+        if(present(cmin)) cmin(ix^D,1)=-cmax(ix^D,1)
+     {end do\}
+      return
+    end if
 
     select case (boundspeed)
     case (1)
@@ -4313,6 +4478,7 @@ contains
     double precision             :: uawsom_lperp(ixI^S), uawsom_denom
     double precision             :: uawsom_pwave, uawsom_Bi
     double precision             :: bunit_tc(ndir)
+    double precision             :: radius, collisional, collisionless
     integer                      :: iw, ix^D
 
     if(mhd_uawsom) call mhd_uawsom_get_coefficients(w,x,ixI^L,ixO^L,.true.,&
@@ -4412,7 +4578,18 @@ contains
      {end do\}
     end do
 
-    if(mhd_hyperbolic_tc) then
+    if(mhd_hollweg_heat_flux) then
+     {do ix^DB=ixOmin^DB,ixOmax^DB\}
+        ! Finite volume indexes each face by the cell on its lower side.
+        radius=x(ix^D,1)
+        if(idim==1) radius=radius+0.5d0*block%dx(ix^D,1)
+        call mhd_hollweg_weights(radius,collisional,collisionless)
+        bunit_tc=B_unit_vector(w(ix^D,mag(1:ndir)))
+        f(ix^D,e_)=f(ix^D,e_)+collisional*w(ix^D,qpar_)*bunit_tc(idim)+ &
+          collisionless*hollweg_pressure_factor*w(ix^D,p_)*w(ix^D,mom(idim))
+        f(ix^D,qpar_)=zero
+     {end do\}
+    else if(mhd_hyperbolic_tc) then
      {do ix^DB=ixOmin^DB,ixOmax^DB\}
         bunit_tc=B_unit_vector(w(ix^D,mag(1:ndir)))
         f(ix^D,e_)=f(ix^D,e_)+w(ix^D,qpar_)*bunit_tc(idim)

@@ -12,6 +12,9 @@ module mod_physics
 
   double precision :: phys_gamma=5.d0/3.d0
 
+  !> Cap the global GLM cleaning speed at the CFL limit for the accepted timestep.
+  logical :: phys_limit_glm_cmax = .false.
+
   !> To use wider stencils in flux calculations. A value of 1 will extend it by
   !> one cell in both directions, in any dimension
   integer :: phys_wider_stencil = 0
