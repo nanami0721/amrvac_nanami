@@ -1504,9 +1504,9 @@ contains
     if(mhd_hollweg_heat_flux) then
       if(coordinate/=spherical.and.coordinate/=yinyang) &
         call mpistop('Hollweg heat flux requires spherical or Yin-Yang coordinates')
-      if(type_divb/=divb_glm.or.yy_ct_experimental.or.stagger_grid) &
-        call mpistop("Hollweg heat flux requires typedivbfix='glm'")
-      phys_limit_glm_cmax=.true.
+      if(type_divb/=divb_glm.and.type_divb/=divb_ct) &
+        call mpistop("Hollweg heat flux requires typedivbfix='glm' or 'ct'")
+      if(type_divb==divb_glm) phys_limit_glm_cmax=.true.
       if(any(flux_method(1:refine_max_level)/=fs_hll)) &
         call mpistop("Hollweg heat flux requires flux_scheme='hll' on all active levels")
       if(t_stepper==twostep.and.t_integrator==Predictor_Corrector) then
@@ -1559,8 +1559,8 @@ contains
            .not.(total_energy.or.mhd_internal_e)) &
           call mpistop('Yin-Yang GLM requires total or internal energy')
       end if
-      if(mhd_hyperbolic_tc.and.(yy_ct_experimental.or.mhd_hyperbolic_tc_use_perp)) &
-        call mpistop("Yin-Yang hyperbolic conduction requires GLM and field-aligned heat flux")
+      if(mhd_hyperbolic_tc.and.mhd_hyperbolic_tc_use_perp) &
+        call mpistop('Yin-Yang hyperbolic conduction requires field-aligned heat flux')
       if(mhd_trac.and.mhd_trac_type/=2) call mpistop("Yin-Yang MHD supports only LTRAC (mhd_trac_type=2)")
       if(mhd_semirelativistic.or.mhd_hydrodynamic_e.or.mhd_uawsom.or. &
          mhd_radiative_transfer.or.mhd_radiation_fld.or. &
@@ -3179,7 +3179,7 @@ contains
   end subroutine mhd_hollweg_weights
 
   !> Upper bound on the absolute principal wave speeds of the coupled system.
-  !> The normal B and psi subsystem is solved independently by GLM.
+  !> The normal face field is supplied independently by GLM or CT.
   pure function mhd_hollweg_signal(rho, pressure, velocity, B, qpar, idim, collisional, collisionless) result(speed)
     use mod_global_parameters, only: courantpar
     double precision, intent(in) :: rho, pressure, velocity, B(:), qpar, collisional, collisionless
@@ -3218,8 +3218,8 @@ contains
     end if
     thermal_speed=sqrt(collisional*relaxation_factor*(eos%gamma*pressure_per_rho+va2))* &
       normal_direction/courantpar
-    ! qpar*d(b_n)/d(B_t) is a pressure-row perturbation. The GLM solve
-    ! supplies a single B_n, so only the derivatives in B_t enter this block.
+    ! qpar*d(b_n)/d(B_t) is a pressure-row perturbation. The shared face
+    ! field B_n is fixed, so only the derivatives in B_t enter this block.
     speed=speed+thermal_speed
     bunit(idim)=0.d0
     orientation_speed=collisional*eos%gamma_minus_1*normal_direction*sqrt(^C&bunit(^C)**2+)

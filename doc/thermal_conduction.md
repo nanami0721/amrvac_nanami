@@ -151,9 +151,14 @@ radii and is converted using the simulation length unit in cgs or SI.
 /
 ```
 
-Set the HLL scheme on every active AMR level. Use a global timestep. Optically
-thin radiative cooling and LTRAC (`mhd_trac_type=2`) can be enabled. The
-restriction to parallel hyperbolic conduction also applies when using LTRAC.
+Set the HLL scheme on every active AMR level and use a global timestep. Both
+GLM and constrained transport (`typedivbfix='ct'`) support the heat flux.
+On a Yin–Yang CT grid, set `yy_ct_experimental=T`, `ct_stage_split=T`,
+`dimsplit=F`, `time_stepper='threestep'`, and `time_integrator='ssprk3'`
+in `&methodlist`, and set `type_ct='uct_hll'` in `&mhd_list`.
+CT takes the normal magnetic field for each face from the staggered state
+and uses it to evaluate the heat flux and HLL bounds on both sides of the face.
+Optically thin radiative cooling and LTRAC (`mhd_trac_type=2`) can be enabled.
 
 HLL and CFL use a common bound on the frozen local principal matrix. It
 includes the modified compressive response, pressure advection by the
@@ -162,9 +167,9 @@ direction in the parallel energy flux. The bound can grow near an oblique
 weak field with finite \f$q_\parallel\f$, where the direction is sensitive to
 the magnetic components. It bounds eigenvalue magnitudes. Real characteristic
 speeds are not guaranteed for arbitrary nonequilibrium states of the heat
-flux, especially with a gradient-dependent relaxation time. The GLM cleaning
-speed is shared by both patches in Yin–Yang. It is capped by the CFL limit
-from physical cell lengths and the accepted timestep.
+flux, especially with a gradient-dependent relaxation time. When GLM is
+enabled, the cleaning speed is capped by the CFL limit from physical cell
+lengths and the accepted timestep, and is shared by both patches in Yin–Yang.
 
 ## Perpendicular hyperbolic conduction {#tc-hyperbolic-perpendicular}
 

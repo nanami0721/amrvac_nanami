@@ -55,9 +55,16 @@ MHD allows user gravity and local optically thin radiative cooling
 (`mhd_radiative_cooling=T`). For the Iijima LTRAC cutoff and radiative-loss
 correction add `mhd_trac=T, mhd_trac_type=2` in `&mhd_list`.
 The two patches compute the cutoff from the filled MHD state and share the
-peak temperature used to limit it. GLM also supports field-aligned hyperbolic conduction
-(`mhd_hyperbolic_tc=T`, `mhd_hyperbolic_tc_use_perp=F`). GLM and experimental
-CT support parabolic STS conduction (`mhd_thermal_conduction=T`). Radiative transfer remains disabled.
+peak temperature used to limit it. Both GLM and experimental CT support
+field-aligned hyperbolic conduction (`mhd_hyperbolic_tc=T`,
+`mhd_hyperbolic_tc_use_perp=F`) and parabolic STS conduction
+(`mhd_thermal_conduction=T`). The signed parallel heat flux `q` is
+interpolated as a scalar across the patch overlap. Its direction follows the
+local magnetic unit vector, which transforms with the patch basis. At radial
+boundaries `q` inherits the density boundary type. For a special CT inner
+boundary, supply the parallel heat flux in `usr_special_bc`. The optional
+[Hollweg blend](thermal_conduction.md#tc-hollweg) requires internal energy and
+HLL. Radiative transfer remains disabled.
 Central gravity has passed the equilibrium validation described below.
 User source and boundary callbacks
 must use the appropriate patch frame; no automatic transformation of arbitrary
