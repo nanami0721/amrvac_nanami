@@ -1,6 +1,7 @@
 !> Module for reading input and writing output
 module mod_input_output
-  use mod_yinyang, only: yy_checkpoint, yy_checkpoint_begin, yy_ct_face_moments
+  use mod_yinyang, only: yy_checkpoint, yy_checkpoint_begin, yy_ct_face_moments, &
+    yy_ct_covariant_seam_emf
   use mod_comm_lib, only: mpistop
   use mod_basic_types, only: name_len
 
@@ -262,6 +263,7 @@ contains
     namelist /methodlist/ time_stepper, time_integrator, &
          source_split_usr, typesourcesplit, local_timestep, &
          dimsplit, typedimsplit, flux_scheme, limit_on_wold, ct_stage_split, yy_ct_experimental, yy_ct_face_moments, &
+         yy_ct_covariant_seam_emf, &
          limiter, gradient_limiter, cada3_radius, &
          loglimit, typeboundspeed, H_correction, &
          typetvd, typeentropy, entropycoef, typeaverage, &
@@ -625,9 +627,6 @@ contains
        read(unitpar, stoplist, end=103)
 
 103    rewind(unitpar)
-       read(unitpar, methodlist, end=104)
-
-104    rewind(unitpar)
        read(unitpar, boundlist, end=105)
 
 105    rewind(unitpar)
@@ -645,6 +644,15 @@ contains
        if (base_filename /= basename_prev) &
             basename_full = trim(basename_full) // trim(base_filename)
        basename_prev = base_filename
+    end do
+
+    ! A later par file can change the mesh level. Resolve the fixed-grid CT
+    ! default first, then apply explicit method overrides in file order.
+    yy_ct_covariant_seam_emf = yinyang_enabled.and.stagger_grid.and.refine_max_level==1
+    do i = 1,size(par_files)
+       open(unitpar, file=trim(par_files(i)), status='old')
+       read(unitpar, methodlist, end=109)
+109    close(unitpar)
     end do
 
     base_filename = basename_full

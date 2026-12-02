@@ -185,6 +185,8 @@ the same-orientation controls suite containing `yy-p0-s2-d1-hllmc` and its
 memory record. It also repeats candidate HLL+MC forward transport at four ranks.
 Builds/runs retain the established 4 GiB/1 GiB and 65%/68% memory protections.
 The two source directories must be outside the development checkout.
+For snapshots with covariant seam EMF support, the driver explicitly sets
+`yy_ct_covariant_seam_emf=F` to preserve the historical representation comparison.
 
 Run `analyze_representation.py EXTERNAL_DIRECTORY --reference-results
 EXTERNAL_CONTROLS` under `memory_guard.py`. It verifies unchanged initial samples,

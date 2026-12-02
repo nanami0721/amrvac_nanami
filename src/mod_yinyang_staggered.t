@@ -7,6 +7,7 @@ module mod_yinyang_staggered
   integer, parameter, public :: yy_face_location=1, yy_edge_location=2
   public :: yy_staggered_table, yy_staggered_build, yy_staggered_exchange
   public :: yy_staggered_clear, yy_staggered_basis, yy_staggered_offset
+  public :: yy_staggered_scalar_build, yy_staggered_scalar_exchange
   integer,parameter,public :: yy_staggered_max_sources=128
   public :: yy_staggered_sources, yy_staggered_coordinates, yy_staggered_bracket
   abstract interface
@@ -386,6 +387,80 @@ contains
       r=0.5d0*(radial(i)+radial(i+1))
     end if
   end function
+
+  ! Exchange scalar cochains in their existing units. Sites are native
+  ! upper-cell indices, with -1 denoting a physical lower edge.
+  subroutine yy_staggered_scalar_build(t,comm,patch,bn,nn,directory,ends,sites,weight)
+    type(yy_staggered_table),intent(out) :: t
+    integer,intent(in) :: comm,patch,bn(3),nn(3),directory(:,:),ends(0:),sites(:,:)
+    double precision,intent(in) :: weight(:)
+    integer :: np,ierr,n,p,k,nt,ns,off,nb(3),bc(3),idx(3),c
+    integer,allocatable :: owner(:,:,:),id(:,:,:),peer(:),requests(:,:),out(:,:),cursor(:)
+    call MPI_COMM_SIZE(comm,np,ierr)
+    nt=size(weight);nb=nn/bn;t%comm=comm
+    if(size(sites,1)/=4.or.size(sites,2)/=nt.or.ends(0)/=0.or.ends(ubound(ends,1))/=nt) call fail(comm,12)
+    allocate(owner(0:nb(1)-1,0:nb(2)-1,0:nb(3)-1),id(0:nb(1)-1,0:nb(2)-1,0:nb(3)-1))
+    allocate(peer(nt),requests(5,nt),out(5,nt),cursor(np),t%sc(np),t%sd(np),t%rc(np),t%rd(np))
+    allocate(t%term_slot(nt),t%term_end(0:1,size(ends)-1))
+    t%term_end(0,:)=ends(:size(ends)-2)
+    t%term_end(1,:)=ends(1:)
+    t%term_weight=weight
+    owner=0
+    do n=1,size(directory,2)
+      if(directory(6,n)==patch) cycle
+      bc=directory(1:3,n)
+      if(any(bc<0).or.any(bc>=nb)) call fail(comm,14)
+      if(owner(bc(1),bc(2),bc(3))/=0) call fail(comm,16)
+      owner(bc(1),bc(2),bc(3))=directory(5,n)+1
+      id(bc(1),bc(2),bc(3))=directory(4,n)
+    end do
+    if(any(owner==0)) call fail(comm,17)
+    t%sc=0
+    do n=1,nt
+      idx=sites(1:3,n);c=sites(4,n)
+      if(c<1.or.c>3.or.any(idx< -1).or.any(idx>=nn)) call fail(comm,12)
+      if(idx(c)<0) call fail(comm,12)
+      bc=max(0,idx/bn)
+      p=owner(bc(1),bc(2),bc(3));peer(n)=p
+      requests(:,n)=[id(bc(1),bc(2),bc(3)),idx-bc*bn,c]
+      t%sc(p)=t%sc(p)+1
+    end do
+    t%sd(1)=0
+    do p=2,np
+      t%sd(p)=t%sd(p-1)+t%sc(p-1)
+    end do
+    cursor=0
+    do n=1,nt
+      p=peer(n);off=t%sd(p)+cursor(p)+1;cursor(p)=cursor(p)+1
+      out(:,off)=requests(:,n)
+      t%term_slot(n)=off
+    end do
+    call compact_requests(t,out)
+    call MPI_ALLTOALL(t%sc,1,MPI_INTEGER,t%rc,1,MPI_INTEGER,comm,ierr)
+    t%rd(1)=0
+    do p=2,np
+      t%rd(p)=t%rd(p-1)+t%rc(p-1)
+    end do
+    ns=sum(t%rc)
+    allocate(t%request(5,ns),t%send(ns),t%recv(sum(t%sc)))
+    call MPI_ALLTOALLV(out,5*t%sc,5*t%sd,MPI_INTEGER,t%request,5*t%rc,5*t%rd,MPI_INTEGER,comm,ierr)
+  end subroutine
+
+  subroutine yy_staggered_scalar_exchange(t,samples,values)
+    type(yy_staggered_table),intent(inout) :: t
+    double precision,intent(in) :: samples(:)
+    double precision,intent(out) :: values(:)
+    integer :: ierr,n,k
+    if(size(samples)/=size(t%send).or.size(values)/=size(t%term_end,2)) call fail(t%comm,21)
+    t%send=samples
+    call MPI_ALLTOALLV(t%send,t%rc,t%rd,MPI_DOUBLE_PRECISION,t%recv,t%sc,t%sd,MPI_DOUBLE_PRECISION,t%comm,ierr)
+    values=0.d0
+    do n=1,size(values)
+      do k=t%term_end(0,n)+1,t%term_end(1,n)
+        values(n)=values(n)+t%term_weight(k)*t%recv(t%term_slot(k))
+      end do
+    end do
+  end subroutine
 
   ! A native face/edge appears in many virtual stencils. Compact per-peer
   ! request lists in first-use order while preserving every reconstruction sum.

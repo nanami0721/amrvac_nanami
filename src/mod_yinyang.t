@@ -19,8 +19,9 @@ module mod_yinyang
   use mod_forest, only: particle_mesh_epoch
   implicit none
   private
-  ! Owned here: only input parsing and Yin-Yang initialization use this option.
+  ! Input defaults are resolved in read_par_files before Yin-Yang validation.
   logical,public :: yy_ct_face_moments=.false.
+  logical,public :: yy_ct_covariant_seam_emf=.false.
   public :: yy_validate, yy_exchange, yy_basis, yy_position, yy_checkpoint, yy_checkpoint_begin, yy_report
   public :: yy_invalidate_after_regrid, yy_refresh_glm_mode
   logical,save :: glm_mode_known=.false., glm_mode_mixed=.false.
@@ -610,21 +611,31 @@ contains
 
   ! Receiver rows are local block ID, native i,j,k and direction. Select only
   ! desired interface edges; uncomputed UCT workspace may never be a donor.
-  subroutine yy_prepare_ct_edges(plan,s,receivers,radial_extrapolate,native_midpoint,level)
+  subroutine yy_prepare_ct_edges(plan,s,receivers,radial_extrapolate,native_midpoint,level,covariant)
     type(yy_ct_stage_plan),intent(out) :: plan
     type(state),intent(in) :: s(max_blocks)
     integer,intent(in) :: receivers(:,:)
-    logical,optional,intent(in) :: radial_extrapolate,native_midpoint
+    logical,optional,intent(in) :: radial_extrapolate,native_midpoint,covariant
     integer,optional,intent(in) :: level
     {^IFTHREED
-    logical :: midpoint
-    integer :: nn(3),bn(3),n,g,c,idx(3),lo(3),hi(3)
+    logical :: midpoint,covariant_map
+    integer,allocatable :: indices(:,:)
+    integer :: nn(3),bn(3),n,g,c,idx(3),lo(3),hi(3),gi(3)
     integer,allocatable :: directory(:,:)
     double precision,allocatable :: radial(:),centers(:,:),widths(:)
     double precision :: angular(2,2),offset(3)
     if(size(receivers,1)/=5) call mpistop('CT edge receiver shape must be (5,n)')
+    covariant_map=.false.
+    if(present(covariant)) covariant_map=covariant
+    if(covariant_map) then
+      if(refine_max_level/=1) call mpistop('covariant edge transfer requires a fixed Yin-Yang grid')
+      if(present(level)) then
+        if(level/=1) call mpistop('covariant edge transfer only supports level one')
+      end if
+    end if
     call yy_staggered_mesh(s,bn,nn,radial,angular,directory,level)
     allocate(centers(3,size(receivers,2)),widths(size(receivers,2)))
+    if(covariant_map) allocate(indices(3,size(receivers,2)))
     do n=1,size(receivers,2)
       g=receivers(1,n);c=receivers(5,n);idx=receivers(2:4,n)
       if(c<1.or.c>3) call mpistop('invalid receiving edge direction')
@@ -634,6 +645,8 @@ contains
       offset=0.5d0;offset(c)=0.d0
       centers(:,n)=s(g)%x(idx(1),idx(2),idx(3),:)+offset*s(g)%dx(idx(1),idx(2),idx(3),:)
       widths(n)=s(g)%dx(idx(1),idx(2),idx(3),c)
+      if(covariant_map) indices(:,n)=([node(pig1_,g),node(pig2_,g),node(pig3_,g)]-1)*bn &
+        +idx-[ixMlo1,ixMlo2,ixMlo3]+1
     end do
     midpoint=.true.;if(present(native_midpoint))midpoint=native_midpoint
     if(refine_max_level>1) then
@@ -651,7 +664,7 @@ contains
       end if
     else
       call yy_ct_edge_build(plan%edge,MPI_COMM_WORLD,yy_patch,bn,nn,radial,angular,directory, &
-        centers,widths,receivers(5,:),radial_extrapolate,native_midpoint=midpoint)
+        centers,widths,receivers(5,:),radial_extrapolate,native_midpoint=midpoint,covariant_indices=indices)
       allocate(plan%donor_level_range(2,size(receivers,2)))
       plan%donor_level_range=1
     end if
@@ -662,6 +675,11 @@ contains
       lo=[ixMlo1-1,ixMlo2-1,ixMlo3-1];lo(c)=lo(c)+1
       if(any(idx<lo).or.any(idx>[ixMhi1,ixMhi2,ixMhi3])) &
         call mpistop('donor outside computed UCT edge stencil')
+      if(covariant_map) then
+        g=plan%edge%samples%request(1,n)
+        gi=([node(pig1_,g),node(pig2_,g),node(pig3_,g)]-1)*bn+idx-[ixMlo1,ixMlo2,ixMlo3]
+        if(ct_seam_edge(gi,c,nn)) call mpistop('covariant donor edge also lies on an angular seam')
+      end if
     end do
     plan%receivers=receivers
     allocate(plan%packed(size(plan%edge%samples%request,2)),plan%received(size(receivers,2)))
@@ -1209,7 +1227,8 @@ contains
         end do
         if(pass==1) allocate(receivers(5,count))
       end do
-      call yy_prepare_ct_edges(runtime_ct(l)%edges,s,receivers,radial_extrapolate=.true.,level=l)
+      call yy_prepare_ct_edges(runtime_ct(l)%edges,s,receivers,radial_extrapolate=.true.,level=l, &
+        covariant=yy_ct_covariant_seam_emf)
       deallocate(receivers)
     end do
     ! A fixed-grid sampler can pack owner edges directly. Check once per
@@ -1519,6 +1538,8 @@ contains
     use mod_usr_methods, only: usr_special_bc,usr_set_electric_field
     integer :: iw
     if(yy_ct_face_moments.and..not.yy_ct_experimental)call mpistop('face moments require experimental YY CT')
+    if(yy_ct_covariant_seam_emf.and.(.not.yinyang_enabled.or..not.stagger_grid.or.refine_max_level/=1)) &
+      call mpistop('covariant seam EMF requires fixed-grid experimental YY CT')
     if(yy_ct_experimental.and..not.yinyang_enabled) call mpistop('YY CT requires yinyang coordinates')
     if(.not.yinyang_enabled) return
     {^IFTHREED

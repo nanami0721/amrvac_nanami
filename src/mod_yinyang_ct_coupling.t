@@ -3,7 +3,8 @@ module mod_yinyang_ct_coupling
   use mpi
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   use mod_yinyang_staggered, only: yy_staggered_table, yy_staggered_build, &
-    yy_staggered_exchange, yy_staggered_basis, yy_edge_location, yy_face_location, yy_staggered_sources
+    yy_staggered_exchange, yy_staggered_basis, yy_edge_location, yy_face_location, yy_staggered_sources, &
+    yy_staggered_scalar_build, yy_staggered_scalar_exchange
   implicit none
   private
   public :: yy_ct_edge_plan, yy_ct_edge_build, yy_ct_edge_exchange, yy_ct_edge_clear
@@ -17,6 +18,7 @@ module mod_yinyang_ct_coupling
   end type
   type yy_ct_edge_plan
     type(yy_staggered_table) :: samples
+    logical :: covariant=.false.
     double precision,allocatable :: line_weights(:,:,:), donor_length(:), scaled(:), vectors(:,:)
     logical,allocatable :: covered(:)
   end type
@@ -117,12 +119,14 @@ contains
     end do
   end subroutine
 
-  subroutine yy_ct_edge_build(plan,comm,patch,bn,nn,radial,angular,directory,centers,widths,directions,radial_extrapolate,native_midpoint,sources)
+  subroutine yy_ct_edge_build(plan,comm,patch,bn,nn,radial,angular,directory,centers,widths,directions, &
+      radial_extrapolate,native_midpoint,sources,covariant_indices)
     type(yy_ct_edge_plan),intent(inout) :: plan
     integer,intent(in) :: comm,patch,bn(3),nn(3),directory(:,:),directions(:)
     double precision,intent(in) :: radial(0:),angular(2,2),centers(:,:),widths(:)
     logical,optional,intent(in) :: radial_extrapolate,native_midpoint
     procedure(yy_staggered_sources),optional :: sources
+    integer,intent(in),optional :: covariant_indices(:,:)
     double precision,allocatable :: points(:,:)
     integer,allocatable :: idmap(:)
     double precision :: pos(3,2),weights(3,2),r,step(2),frame(3,3),jacobian
@@ -134,6 +138,13 @@ contains
       call edge_error(comm,'invalid receiver array shapes')
     if(any(directions<1).or.any(directions>3).or.any(widths<=0.d0).or. &
       .not.all(ieee_is_finite(widths))) call edge_error(comm,'invalid edge direction or width')
+    if(present(covariant_indices)) then
+      if(size(covariant_indices,1)/=3.or.size(covariant_indices,2)/=nt.or.present(sources)) &
+        call edge_error(comm,'invalid fixed-grid covariant edge map')
+      call yy_ct_covariant_build(plan%samples,comm,patch,bn,nn,angular,directory,covariant_indices,directions)
+      allocate(plan%covered(nt));plan%covered=.true.;plan%covariant=.true.
+      return
+    end if
     ! Native UCT supplies midpoint approximations, not exact line averages.
     ! Select quadrature once at plan construction; the exchange kernel is shared.
     midpoint=.false.;if(present(native_midpoint))midpoint=native_midpoint
@@ -199,6 +210,10 @@ contains
     double precision,intent(in) :: donor_integrals(:)
     double precision,intent(out) :: receiver_integrals(:)
     integer :: n,q,nq
+    if(plan%covariant) then
+      call yy_staggered_scalar_exchange(plan%samples,donor_integrals,receiver_integrals)
+      return
+    end if
     nq=size(plan%line_weights,2)
     if(size(donor_integrals)/=size(plan%scaled).or.size(receiver_integrals)/=size(plan%covered)) &
       call edge_error(plan%samples%comm,'edge exchange shapes disagree with plan')
@@ -210,6 +225,194 @@ contains
       do q=1,nq
         receiver_integrals(n)=receiver_integrals(n)+ &
           dot_product(plan%line_weights(:,q,n),plan%vectors(:,nq*(n-1)+q))
+      end do
+    end do
+  end subroutine
+
+  ! Lowest-order tensor-product edge 1-form on the donor chart. The charts
+  ! share radial faces. A receiving radial edge only needs a bilinear average;
+  ! an angular arc lies on one donor radial node and may cross donor cells.
+  subroutine yy_ct_covariant_build(samples,comm,patch,bn,nn,angular,directory,indices,directions)
+    type(yy_staggered_table),intent(out) :: samples
+    integer,intent(in) :: comm,patch,bn(3),nn(3),directory(:,:),indices(:,:),directions(:)
+    double precision,intent(in) :: angular(2,2)
+    type angular_stencil
+      integer,allocatable :: sites(:,:)
+      double precision,allocatable :: weights(:)
+    end type
+    type(angular_stencil),allocatable :: cache(:,:,:)
+    integer,allocatable :: ends(:),sites(:,:),side(:),pos(:)
+    double precision,allocatable :: weights(:)
+    integer :: n,i,j,k,c,s,q,first,last
+    allocate(cache(3,4,0:maxval(nn(2:3))),ends(0:size(directions)),side(size(directions)),pos(size(directions)))
+    ends(0)=0
+    do n=1,size(directions)
+      c=directions(n);j=indices(2,n);k=indices(3,n)
+      if(c/=2.and.(j==0.or.j==nn(2))) then
+        s=merge(1,2,j==0);q=k
+      else if(c/=3.and.(k==0.or.k==nn(3))) then
+        s=merge(3,4,k==0);q=j
+      else
+        call edge_error(comm,'covariant edge is outside an angular seam')
+      end if
+      side(n)=s;pos(n)=q
+      associate(slot=>cache(c,s,q))
+      if(.not.allocated(slot%sites)) call covariant_angular_weights(comm,nn(2:3),angular,c,j,k,slot%sites,slot%weights)
+      ends(n)=ends(n-1)+size(slot%weights)
+      end associate
+    end do
+    allocate(sites(4,ends(size(directions))),weights(ends(size(directions))))
+    do n=1,size(directions)
+      c=directions(n);i=indices(1,n)
+      first=ends(n-1)+1;last=ends(n)
+      sites(1,first:last)=i-1
+      sites(2:4,first:last)=cache(c,side(n),pos(n))%sites
+      sites(2:3,first:last)=sites(2:3,first:last)-1
+      weights(first:last)=cache(c,side(n),pos(n))%weights
+    end do
+    call yy_staggered_scalar_build(samples,comm,patch,bn,nn,directory,ends,sites,weights)
+  end subroutine
+
+  subroutine covariant_angular_weights(comm,nn,angular,c,j,k,sites,weights)
+    integer,intent(in) :: comm,nn(2),c,j,k
+    double precision,intent(in) :: angular(2,2)
+    integer,allocatable,intent(out) :: sites(:,:)
+    double precision,allocatable,intent(out) :: weights(:)
+    double precision,parameter :: nodes(8)=[-.9602898564975363d0,-.7966664774136267d0, &
+      -.5255324099163290d0,-.1834346424956498d0,.1834346424956498d0,.5255324099163290d0, &
+       .7966664774136267d0,.9602898564975363d0]
+    double precision,parameter :: gauss(8)=[.1012285362903763d0,.2223810344533745d0, &
+       .3137066458778873d0,.3626837833783620d0,.3626837833783620d0,.3137066458778873d0, &
+       .2223810344533745d0,.1012285362903763d0]
+    double precision,parameter :: tie=1.d-12
+    double precision :: dx(2),location(2),angles(2),sph(2),deriv(2),fraction(2),left,right,fixed
+    double precision :: start,finish,center,halfwidth,target,sf,cf,potential(2),work(4),value
+    double precision :: cut(2*sum(nn)+2)
+    integer :: d,n,m,h,count,unique,p,offset,b(2),a,slot
+    dx=(angular(:,2)-angular(:,1))/nn
+    location=angular(:,1)+[j,k]*dx
+    if(c==1) then
+      call covariant_map(location,0,sph,deriv)
+      call donor_cell(comm,nn,angular(:,1),dx,sph,b,fraction)
+      allocate(sites(3,4),weights(4))
+      do h=0,3
+        a=mod(h,2);d=h/2
+        sites(:,h+1)=[b(1)+a,b(2)+d,1]
+        weights(h+1)=merge(fraction(1),1.d0-fraction(1),a==1)*merge(fraction(2),1.d0-fraction(2),d==1)
+      end do
+      return
+    end if
+    d=c-1
+    left=location(d)-dx(d);right=location(d);fixed=location(3-d)
+    cut(1:2)=[left,right];count=2
+    do n=1,nn(1)-1
+      ! Donor cos(theta) is sin(theta_receiver)*sin(phi_receiver).
+      target=angular(1,1)+n*dx(1)
+      call covariant_roots(0.d0,sin(fixed),-cos(target),left,right,potential,m)
+      do h=1,m
+        count=count+1;cut(count)=potential(h)
+      end do
+    end do
+    do n=1,nn(2)-1
+      target=angular(2,1)+n*dx(2);sf=sin(target);cf=cos(target)
+      if(d==1) then
+        call covariant_roots(-cf,-cos(fixed)*sf,0.d0,left,right,potential,m)
+      else
+        call covariant_roots(-sin(fixed)*sf,0.d0,-cos(fixed)*cf,left,right,potential,m)
+      end if
+      do h=1,m
+        angles=location;angles(d)=potential(h)
+        call covariant_map(angles,d,sph,deriv)
+        if(abs(sph(2)-target)>1.d-10) cycle
+        count=count+1;cut(count)=potential(h)
+      end do
+    end do
+    do n=2,count
+      value=cut(n);m=n-1
+      do while(m>=1)
+        if(cut(m)<=value) exit
+        cut(m+1)=cut(m);m=m-1
+      end do
+      cut(m+1)=value
+    end do
+    unique=1
+    do n=2,count
+      if(cut(n)-cut(unique)<=tie) cycle
+      unique=unique+1;cut(unique)=cut(n)
+    end do
+    allocate(sites(3,4*(unique-1)),weights(4*(unique-1)))
+    do n=1,unique-1
+      start=cut(n);finish=cut(n+1);center=.5d0*(start+finish);halfwidth=.5d0*(finish-start)
+      angles=location;angles(d)=center
+      call covariant_map(angles,d,sph,deriv)
+      call donor_cell(comm,nn,angular(:,1),dx,sph,b,fraction)
+      work=0.d0
+      do p=1,size(nodes)
+        angles(d)=center+halfwidth*nodes(p)
+        call covariant_map(angles,d,sph,deriv)
+        fraction=(sph-angular(:,1))/dx-b
+        if(any(fraction< -1.d-9).or.any(fraction>1.d0+1.d-9)) call edge_error(comm,'unresolved covariant edge crossing')
+        deriv=halfwidth*gauss(p)*deriv/dx
+        work=work+[deriv(1)*(1.d0-fraction(2)),deriv(1)*fraction(2), &
+          deriv(2)*(1.d0-fraction(1)),deriv(2)*fraction(1)]
+      end do
+      offset=4*(n-1)
+      sites(:,offset+1)=[b(1)+1,b(2),2]
+      sites(:,offset+2)=[b(1)+1,b(2)+1,2]
+      sites(:,offset+3)=[b(1),b(2)+1,3]
+      sites(:,offset+4)=[b(1)+1,b(2)+1,3]
+      weights(offset+1:offset+4)=work
+    end do
+  end subroutine
+
+  subroutine donor_cell(comm,nn,first,dx,sph,b,fraction)
+    integer,intent(in) :: comm,nn(2)
+    double precision,intent(in) :: first(2),dx(2),sph(2)
+    integer,intent(out) :: b(2)
+    double precision,intent(out) :: fraction(2)
+    double precision :: t(2)
+    t=(sph-first)/dx
+    if(any(t< -1.d-9).or.any(t>nn+1.d-9)) call edge_error(comm,'covariant edge lies outside the donor chart')
+    t=max(0.d0,min(dble(nn),t));b=min(floor(t),nn-1)
+    fraction=t-b
+  end subroutine
+
+  pure subroutine covariant_map(angles,d,sph,deriv)
+    integer,intent(in) :: d
+    double precision,intent(in) :: angles(2)
+    double precision,intent(out) :: sph(2),deriv(2)
+    double precision :: st,ct,sp,cp,x,y,z,xd,yd,zd,h2
+    st=sin(angles(1));ct=cos(angles(1));sp=sin(angles(2));cp=cos(angles(2))
+    x=-st*cp;y=ct;z=st*sp;h2=x*x+y*y
+    sph=[atan2(sqrt(h2),z),atan2(y,x)]
+    deriv=0.d0
+    select case(d)
+    case(1)
+      xd=-ct*cp;yd=-st;zd=ct*sp
+    case(2)
+      xd=st*sp;yd=0.d0;zd=st*cp
+    case default
+      return
+    end select
+    deriv=[-zd/sqrt(h2),(x*yd-y*xd)/h2]
+  end subroutine
+
+  pure subroutine covariant_roots(a,b,c,left,right,roots,n)
+    double precision,intent(in) :: a,b,c,left,right
+    double precision,intent(out) :: roots(2)
+    integer,intent(out) :: n
+    double precision,parameter :: pi=acos(-1.d0)
+    double precision :: radius,phase,turn,q0,q
+    integer :: s,m
+    radius=sqrt(a*a+b*b);n=0
+    if(radius<1.d-14.or.abs(c)>radius+1.d-14) return
+    phase=atan2(b,a);turn=acos(max(-1.d0,min(1.d0,-c/radius)))
+    do s=-1,1,2
+      q0=phase+s*turn
+      do m=-1,1
+        q=q0+2.d0*pi*m
+        if(q<=left+1.d-13.or.q>=right-1.d-13) cycle
+        n=n+1;roots(n)=q
       end do
     end do
   end subroutine

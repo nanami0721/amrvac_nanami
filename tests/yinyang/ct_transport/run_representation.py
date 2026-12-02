@@ -32,8 +32,12 @@ for label,source in [('legacy',a.legacy_source),('midpoint',a.candidate_source)]
   assert a.face_probe
   cases=[('hllmc',1 if label=='legacy' else -1,2)]
  if label=='midpoint' and not a.face_probe:cases.append(('hllmc',1,4))
+ # Historical snapshots predate the covariant option and reject its namelist entry.
+ has_covariant_option = 'yy_ct_covariant_seam_emf' in (source/'src/io/mod_input_output.t').read_text()
  for method,direction,ranks in cases:
   name=f'{label}-{method}-d{direction}-np{ranks}';out=r/name;out.mkdir();shutil.copy2(d/'amrvac',out/'amrvac');config=par.replace('direction=1',f'direction={direction}')
+  if has_covariant_option:
+   config=config.replace('&methodlist','&methodlist\n yy_ct_covariant_seam_emf=F')
   if a.face_probe and label=='midpoint':config=config.replace('&methodlist','&methodlist\n yy_ct_face_moments=T')
   if method=='base':config=config.replace("20*'hll'","20*'tvdlf'").replace("20*'woodward'","20*'vanleer'")
   (out/'amrvac.par').write_text(config);job(name,['mpirun','--oversubscribe','-np',ranks,'./amrvac'],out,env)

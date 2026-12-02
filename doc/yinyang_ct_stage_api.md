@@ -173,6 +173,16 @@ The explicit opt-in configuration is:
 /
 ```
 
+On a fixed Yin–Yang CT mesh (`refine_max_level=1`), the default is
+`yy_ct_covariant_seam_emf=T` in `&methodlist`. The exchange transfers the
+donor's oriented edge EMF integrals onto each receiving seam edge before CT
+updates the face fluxes. Radial edges use bilinear interpolation on the
+common radial mesh. Angular edges are integrated along the receiving arc,
+piece by piece where it crosses donor cells. The donor stencil must lie
+inside the other patch. Set `yy_ct_covariant_seam_emf=F` to reproduce the
+Cartesian midpoint transfer used by earlier runs. AMR uses its level-aware
+edge exchange and explicit `T` is supported only for fixed-grid Yin–Yang CT.
+
 The mesh must satisfy the 3D/global-step restrictions. Classical total and
 internal energy are supported. The outer radial boundary uses `cont`. The
 inner radial boundary accepts either `cont` or the paired fluid and edge
@@ -274,7 +284,7 @@ It requires `yy_ct_experimental=T`; the default is **false** because the tested
 nonlinear transport cases did not improve. The explicit component API is
 `yy_prepare_ct_ghosts(plan,s,face_moments=.true.)`, independently selectable in
 analytic tests. Omitting the optional argument preserves the legacy point-based
-face transfer. Edge midpoint representation remains enabled as previously.
+face transfer. The face and seam EMF options are independent.
 
 The new plan fits B=b+G*(x-x_target)/h with trace(G)=0 to 24 **face averages**
 (11 coefficients). Surface moments use four-point Gauss quadrature in each face

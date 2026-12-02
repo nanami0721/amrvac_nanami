@@ -36,7 +36,7 @@ Edge modes:
   `midpoint_exact - integral_exact`, to isolate mixed quadrature conventions.
   This is not an implementable reconstruction upgrade or a transport result.
 
-- 3: native midpoint donors and receiver midpoint quadrature, the current runtime convention.
+- 3: native midpoint donors and receiver midpoint quadrature, used with `yy_ct_covariant_seam_emf=F` on fixed grids.
   Constant Cartesian E must recover the native midpoint curl to roundoff.
 
 Ghost stages: 0 reference+closure; 1 interpolation only; 2 interpolation+closure.
