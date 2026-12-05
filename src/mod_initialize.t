@@ -16,7 +16,7 @@ contains
   subroutine initialize_amrvac()
     use mod_global_parameters
     use mod_input_output
-    use mod_physics, only: phys_check, phys_check_params
+    use mod_physics, only: phys_check, phys_check_params, phys_set_scheme_defaults
     use mod_usr_methods, only: usr_set_parameters
     use mod_bc_data, only: bc_data_init
     use mod_init_datafromfile, only: read_data_init
@@ -31,6 +31,7 @@ contains
 
     ! Read input files
     call read_par_files()
+    if(associated(phys_set_scheme_defaults)) call phys_set_scheme_defaults()
     if(yinyang_enabled.and.eos%eos_type/='FI') call mpistop('yinyang requires FI ideal-gas EOS')
     call yy_validate()
     call initialize_vars()

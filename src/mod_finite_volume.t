@@ -268,8 +268,11 @@ contains
        call phys_modify_wLR(ixI^L,ixCR^L,qt,wLC,wRC,wLp,wRp,sCT,idims)
 
        ! evaluate physical fluxes according to reconstructed status
+       if(mhd_b1_split) b1_split_face_side=-1
        call phys_get_flux(wLC,wLp,x,ixI^L,ixC^L,idims,fLC)
+       if(mhd_b1_split) b1_split_face_side=+1
        call phys_get_flux(wRC,wRp,x,ixI^L,ixC^L,idims,fRC)
+       if(mhd_b1_split) b1_split_face_side=0
        if(need_hd_mom_flux) then
          call phys_get_hd_mom_flux(wLC,wLp,x,ixI^L,ixC^L,idims,fLC_mom)
          call phys_get_hd_mom_flux(wRC,wRp,x,ixI^L,ixC^L,idims,fRC_mom)
@@ -544,7 +547,10 @@ contains
 
       if(flux_adaptive_diffusion) then
         do iw=iws,iwe
-          if(flux_type(idims, iw) == flux_tvdlf) then
+          if(mhd_b1_split.and.flux_type(idims,iw)==flux_special) then
+            ! GLM supplies the common normal induction and cleaning flux.
+            f(ixC^S,iw)=fL(ixC^S,iw)
+          else if(flux_type(idims, iw) == flux_tvdlf) then
             if(stagger_grid) then
               ! CT MHD set zero normal B flux
               f(ixC^S,iw)=0.d0
@@ -570,7 +576,10 @@ contains
         end do
       else
         do iw=iws,iwe
-          if(flux_type(idims, iw) == flux_tvdlf) then
+          if(mhd_b1_split.and.flux_type(idims,iw)==flux_special) then
+            ! GLM supplies the common normal induction and cleaning flux.
+            f(ixC^S,iw)=fL(ixC^S,iw)
+          else if(flux_type(idims, iw) == flux_tvdlf) then
             if(stagger_grid) then
               ! CT MHD set zero normal B flux
               f(ixC^S,iw)=0.d0
@@ -1288,7 +1297,7 @@ contains
     double precision   :: rjve(ixI^S), rjvs(ixI^S)
     double precision   :: ldw(ixI^S), rdw(ixI^S), dwC(ixI^S)
     double precision   :: wb_phi(ixI^S), wb_phi_face(ixI^S), wb_T(ixI^S)
-    double precision   :: tw(3)
+    double precision   :: tw(3), left_weight(ixL^S), right_weight(ixR^S)
 
     jxR^L=ixR^L+kr(idims,^D);
     ! Well-balanced transform: subtract local HSE from pressure before limiting
@@ -1396,6 +1405,20 @@ contains
           call phys_handle_small_values(.true.,wRp,x,ixI^L,ixR^L,'reconstruct right')
        end if
     end select
+    if(mhd_b1_split) then
+      ! Use the unlimited linear traces of B1. The frozen background is
+      ! provided separately at the face, and CT replaces the normal B1 trace.
+      ixC^L=ixL^L+kr(idims,^D);
+      hxC^L=ixL^L-kr(idims,^D);
+      ixO^L=jxR^L+kr(idims,^D);
+      left_weight=half*block%dx(ixL^S,idims)/(x(ixC^S,idims)-x(hxC^S,idims))
+      right_weight=half*block%dx(jxR^S,idims)/(x(ixO^S,idims)-x(ixR^S,idims))
+      do idir=1,ndir
+        iw=iw_mag(idir)
+        wLp(ixL^S,iw)=w(ixL^S,iw)+left_weight*(w(ixC^S,iw)-w(hxC^S,iw))
+        wRp(ixR^S,iw)=w(jxR^S,iw)-right_weight*(w(ixO^S,iw)-w(ixR^S,iw))
+      end do
+    end if
     time_wb_recon = time_wb_recon + timer_close(tw)
 
     ! Well-balanced inverse: add back HSE at interface positions

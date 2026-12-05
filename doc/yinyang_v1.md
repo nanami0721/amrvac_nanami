@@ -17,10 +17,9 @@ activation. This is a distinct coordinate identifier; each patch reuses the
 spherical metric and geometric-source implementation. The Yang frame is the
 proper rotation `(x,y,z) -> (-x,z,y)` of the Yin frame.
 
-> CT development update (2026-11-18): actual fixed-grid UCT-HLL integration is
-> available only with `yy_ct_experimental=T` and `ct_stage_split=T`. See
-> `yinyang_ct_stage_api.md` and `tests/yinyang/ct_static` for static-field tests,
-> restrictions and measured errors. Default CT rejection remains intentional.
+> Yin–Yang automatically selects staged CT when `typedivbfix='ct'`. See
+> `yinyang_ct_stage_api.md` and `tests/yinyang/ct_static` for the integration
+> and static-field tests.
 
 ## Supported scope
 
@@ -48,8 +47,8 @@ proper rotation `(x,y,z) -> (-x,z,y)` of the Yin frame.
   corners and at all adaptive CT physical corners. GLM same-level corner
   stencils use the opposite patch's radial ghost data.
 
-Cost-weighted automatic load balancing, local timesteps, non-experimental CT,
-B0 splitting, particles, multigrid, angular periodicity, arbitrary partial-state exchange,
+Cost-weighted automatic load balancing, local timesteps, CT solvers other than UCT-HLL,
+particles, multigrid, angular periodicity, arbitrary partial-state exchange,
 extra/auxiliary primary state and most additional HD/MHD sources are rejected.
 MHD allows user gravity and local optically thin radiative cooling
 (`mhd_radiative_cooling=T`). For the Iijima LTRAC cutoff and radiative-loss
@@ -70,6 +69,107 @@ User source and boundary callbacks
 must use the appropriate patch frame; no automatic transformation of arbitrary
 user callbacks is possible. Scalar prescribed velocities are likewise local
 components, not automatically a common Cartesian velocity on both patches.
+
+## Yin–Yang CT switches
+
+With `typedivbfix='ct'`, Yin–Yang defaults to UCT-HLL and unsplit SSPRK3.
+On a fixed grid it also defaults to HLL fluid fluxes, B1 splitting and
+beta-weighted UCT dissipation. For the standard ideal-MHD setup the only
+required magnetic-method setting is shown below.
+
+```fortran
+&mhd_list
+ typedivbfix='ct'
+/
+```
+
+CT exchanges magnetic face halos and edge electric fields across the
+patches. In each SSPRK3 stage it prepares
+the fluxes and electric fields for all blocks, synchronizes them, then
+updates the state. The two staging flags in older parameter files are
+still accepted. Geometry and the induction method determine their
+effective values on Yin–Yang.
+
+The `yy_ct_covariant_seam_emf` setting selects how CT transfers the
+electric-field line integrals between patches. It defaults to true for
+fixed-grid Yin–Yang CT. GLM disables CT options. Other CT geometries
+disable the Yin–Yang options and may still opt into `ct_stage_split`.
+
+## Static potential-field splitting with CT
+
+To evolve a residual on top of a static potential alone, set
+`B0field=T` and `mhd_b1_split=F` in `&mhd_list`. Supply the same
+potential on both patches. The force-free equations, HLL fluid fluxes
+and covariant seam EMFs are the defaults for this fixed-grid CT setup.
+Classical MHD can evolve either
+internal or total energy. The split path requires ideal induction and
+supports field-aligned parabolic heat conduction. Hyperbolic conduction,
+including the built-in Hollweg option, is incompatible with this split.
+
+Register `usr_set_ct_potential_B0` and a `usr_set_J0` callback that sets
+`J0=0`. Build the magnetic field from the same potential on both patches
+and return its components in local spherical bases and code units. Slots
+`1:3` of the last index of `state%B0` hold all three vector components on the
+upper face of the corresponding axis. Divide each native normal flux by
+`surfaceC` and fill slot `0` at cell centers using the lower plus upper flux
+of each component divided by `2*surface`. Include the ghost cells. Analytic
+setups may use `usr_set_B0` to seed the tangential face components used by
+HLL. The potential callback supplies the conservative normal and center
+fields. Initialization checks their flux closure and consistency in each
+active cell.
+
+Initialize the evolved face field by subtracting the background face flux
+from the original total flux and dividing by the native face area. The
+cell-centered field and, in total-energy mode, the evolved magnetic energy
+use the same residual field. Checkpoints store the residual and paired
+restart regenerates the background from the callbacks, so supply the same
+potential data and normalization when restarting. Reconstruct the physical
+magnetic field in diagnostics by adding the background in the matching
+face or cell representation.
+
+## B1 splitting with CT or GLM
+
+B1 splitting stores a static potential field B00, a frozen field B01
+and an evolved field B1. At a complete time level, the code transfers B1
+into B01 if the domain minimum of `2*p/|B1|^2` is below 10. The transfer
+keeps the total magnetic field and thermal pressure continuous.
+
+On a fixed Yin–Yang CT grid with HLL, the default uses B00+B01+B1.
+Register background callbacks in `usr_init`. The effective split settings
+are available in `usr_set_parameters` and during grid initialization.
+If the user module supplies the face-integrated potential and zero-current
+callbacks described above, initialize the magnetic field as the total
+field minus B00. With no background callbacks, B00 is zero: initialize
+the full magnetic field normally. In both cases B01 starts at zero.
+A point-field callback alone cannot define a CT potential. Supply the
+face and current callbacks to use the automatic split in that case.
+Set `B0field=.false.` to retain a total-field setup, including for an
+older checkpoint written with an unused potential callback. The .yy
+background flag identifies whether a static B00 was prescribed.
+
+UCT uses the local plasma beta computed from the total field. Each edge
+uses the ratio of the summed thermal and magnetic pressures of its four
+adjacent cells. At beta <= 0.005 only B1 enters the dissipative jump.
+At beta >= 0.02 the jump uses B01+B1, with a smooth transition in log
+beta between the two. The physical electric field uses the total field
+throughout. To keep the B1-only jump, set `mhd_uct_beta_blend=.false.`.
+An explicit `yy_ct_covariant_seam_emf=.false.` also disables automatic
+beta weighting. The startup log prints the three effective choices.
+
+B1 splitting requires a fixed three-dimensional grid, global time steps,
+ideal MHD, HLL, and either internal energy or split total energy.
+Selecting AMR or TVDLF keeps the existing Yin–Yang CT method. GLM and
+ordinary spherical CT keep their own defaults. To request B1 splitting
+on these other supported fixed-grid geometries/methods, set
+`mhd_b1_split=.true.` and `B0field=.true.` with a current-free B00.
+Use UCT-HLL for CT or `typedivbfix='glm'` and `usr_set_B0` for GLM.
+Beta-weighted UCT is specific to Yin–Yang CT with covariant seam EMFs.
+
+For enabled B1 splitting, `block%B0` holds B00+B01, and the evolved
+magnetic slots hold B1. Add the two when a user callback requires the
+physical field. A paired native restart saves B01 and B1 and regenerates
+B00 from the same user background. See the
+[checkpoint format](fileformat.md#b1-magnetic-splitting).
 
 ## GLM MHD AMR
 
@@ -150,8 +250,7 @@ checks the face and centered magnetic fields before and after a conduction step.
 
 ## Experimental CT AMR
 
-Enable the existing `ct_stage_split=T` and `yy_ct_experimental=T` options
-with `time_stepper='threestep'`, the CT divergence treatment, and UCT-HLL.
+Select `typedivbfix='ct'` to use the staged CT defaults.
 Allow refinement by setting `refine_max_level>1` with the ordinary mesh and
 refinement controls. TVDLF and HLL are supported at every level. Classical
 total and internal energy, uniform angular spacing, global unsplit SSPRK3,

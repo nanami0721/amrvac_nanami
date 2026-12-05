@@ -7,6 +7,9 @@ module mod_physics
   use mod_physics_roe
 
   implicit none
+
+  procedure(sub_check_params), pointer :: phys_step_boundary => null()
+  procedure(sub_check_params), pointer :: phys_set_scheme_defaults => null()
   public
 
 

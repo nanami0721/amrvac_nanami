@@ -662,6 +662,7 @@ module mod_global_parameters
 
   !> background magnetic field location indicator
   integer :: b0i=0
+  integer :: b1_split_face_side=0
 
   !> Limiter used for prolongation to refined grids and ghost cells
   integer :: prolong_limiter=0
@@ -818,6 +819,9 @@ module mod_global_parameters
   !> split magnetic field as background B0 field
   logical :: B0field=.false.
   logical :: B0fieldAllocCoarse=.false.
+  logical :: mhd_b1_split=.false.
+  logical :: b1_split_zero_potential=.false.
+  logical :: b1_split_native_header=.false.
   !> Use SI units (.true.) or use cgs units (.false.)
   logical :: SI_unit=.false.
 
@@ -938,7 +942,7 @@ module mod_global_parameters
   !> Block pointer for using one block and its previous state
   type(state), pointer :: block
 
-  !$OMP THREADPRIVATE(block,dxlevel,b0i)
+  !$OMP THREADPRIVATE(block,dxlevel,b0i,b1_split_face_side)
 
 contains
 

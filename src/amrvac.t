@@ -288,6 +288,7 @@ contains
     time_evol : do
 
        time_before_advance=MPI_WTIME()
+       if(associated(phys_step_boundary)) call phys_step_boundary()
        ! set time step
        tw_setdt=MPI_WTIME()
        call setdt()

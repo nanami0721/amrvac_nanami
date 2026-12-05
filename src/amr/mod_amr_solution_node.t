@@ -543,6 +543,7 @@ contains
   
     ! initialize background non-evolving solution
     if (B0field) call set_B0_grid(igrid)
+    if (mhd_b1_split) ps(igrid)%B00=ps(igrid)%B0
     if (number_equi_vars>0) call phys_set_equi_vars(igrid)
   
     ! find the blocks on the boundaries
@@ -620,6 +621,15 @@ contains
       if(B0field) then
         allocate(s%B0(ixG^S,1:ndir,0:ndim))
         allocate(s%J0(ixG^S,7-2*ndir:3))
+        if(mhd_b1_split) then
+          s%B0=zero
+          allocate(s%B00(ixG^S,1:ndir,0:ndim),s%B01(ixG^S,1:ndir))
+          s%B01=zero
+          if(stagger_grid) then
+            allocate(s%B01s(ixGs^S,1:nws))
+            s%B01s=zero
+          end if
+        end if
       end if
       if(number_equi_vars > 0) then
         allocate(s%equi_vars(ixG^S,1:number_equi_vars,0:ndim))
@@ -646,6 +656,9 @@ contains
       if(B0field) then
         s%B0=>ps(igrid)%B0
         s%J0=>ps(igrid)%J0
+        s%B00=>ps(igrid)%B00
+        s%B01=>ps(igrid)%B01
+        s%B01s=>ps(igrid)%B01s
       end if
       if(number_equi_vars > 0) then
         s%equi_vars=>ps(igrid)%equi_vars
@@ -722,6 +735,10 @@ contains
       if(B0field) then
         deallocate(s%B0)
         deallocate(s%J0)
+        if(mhd_b1_split) then
+          deallocate(s%B00,s%B01)
+          if(stagger_grid) deallocate(s%B01s)
+        end if
       end if
       if(number_equi_vars > 0) then
         deallocate(s%equi_vars)
@@ -734,7 +751,7 @@ contains
     nullify(s%x,s%dx,s%ds,s%dsC,s%dvolume,s%surfaceC,s%surface)
     nullify(s%is_physical_boundary)
     if(local_timestep) nullify(s%dt)
-    if(B0field) nullify(s%B0,s%J0)
+    if(B0field) nullify(s%B0,s%J0,s%B00,s%B01,s%B01s)
     if(number_equi_vars > 0) then
       nullify(s%equi_vars)
     end if

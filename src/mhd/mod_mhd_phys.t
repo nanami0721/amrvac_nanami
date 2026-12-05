@@ -226,6 +226,10 @@ module mod_mhd_phys
   logical, public :: clean_initial_divb     = .false.
   !> To control divB=0 fix for boundary
   logical, public, protected :: boundary_divbfix(2*^ND)=.true.
+  !> Blend split-field CT dissipation using the local total-field plasma beta.
+  logical, public, protected :: mhd_uct_beta_blend = .false.
+  ! Permission to use each fixed-grid CT default, after ordered namelist overrides.
+  logical, private :: allow_ct_background, allow_ct_b1_split, allow_ct_beta_blend
   !> B0 field is force-free
   logical, public, protected :: B0field_forcefree=.true.
   !> Whether an total energy equation is used
@@ -306,7 +310,7 @@ module mod_mhd_phys
   ! first four are local and only of interest for mod_usr applications
   ! where they can be used in diagnostics
   ! NOTE those with _prim expect primitives on entry
-  public :: mhd_get_pthermal_plus_pradiation
+  public :: mhd_get_pthermal_plus_pradiation, mhd_b1_split_face_background
   public :: mhd_get_csrad2
   public :: mhd_get_trad
   public :: mhd_get_pradiation_from_prim
@@ -325,7 +329,7 @@ contains
     use mod_global_parameters
     use mod_particles, only: particles_eta, particles_etah
     character(len=*), intent(in) :: files(:)
-    integer                      :: n
+    logical :: input_b0, input_split, input_blend
 
     namelist /mhd_list/ mhd_energy, mhd_n_tracer, mhd_adiab,&
       mhd_eta, mhd_eta_hyper, mhd_etah, mhd_eta_ambi, mhd_glm_alpha, mhd_glm_extended, mhd_magnetofriction,&
@@ -333,7 +337,7 @@ contains
       mhd_ambipolar_sts, mhd_gravity, mhd_rotating_frame,mhd_viscosity, typedivbfix, source_split_divb, divbdiff,&
       typedivbdiff, type_ct, divbwave, &
       H_ion_fr, He_ion_fr, He_ion_fr2, SI_unit, B0field ,mhd_dump_full_vars,&
-      B0field_forcefree, Bdip, Bquad, Boct, Busr, mhd_particles,&
+      B0field_forcefree, mhd_b1_split, mhd_uct_beta_blend, Bdip, Bquad, Boct, Busr, mhd_particles,&
       particles_eta, particles_etah,has_equi_rho_and_p,mhd_equi_thermal,&
       boundary_divbfix, boundary_divbfix_skip, mhd_divb_nth, mhd_semirelativistic,&
       mhd_reduced_c, mhd_semirelati_curl_E, clean_initial_divb, mhd_internal_e, numerical_resistive_heating,&
@@ -351,15 +355,70 @@ contains
       mhd_uawsom_thread_radius0, mhd_uawsom_Bref, &
       mhd_uawsom_alfven_corr_length0, mhd_hd_mom_conserve_fix
 
-    do n = 1, size(files)
-       open(unitpar, file=trim(files(n)), status="old")
-       read(unitpar, mhd_list, end=111)
-111    close(unitpar)
-    end do
+    type_ct = 'default'
+    call read_mhd_list()
+    if(yinyang_enabled.and.typedivbfix=='ct') then
+      ! Resolve the true-default case as well. This distinguishes an omitted
+      ! logical from an explicit F, including overrides in a later input file.
+      input_b0=B0field
+      input_split=mhd_b1_split
+      input_blend=mhd_uct_beta_blend
+      B0field=.true.
+      mhd_b1_split=.true.
+      mhd_uct_beta_blend=.true.
+      call read_mhd_list()
+      allow_ct_background=B0field
+      allow_ct_b1_split=mhd_b1_split
+      allow_ct_beta_blend=mhd_uct_beta_blend
+      B0field=input_b0
+      mhd_b1_split=input_split
+      mhd_uct_beta_blend=input_blend
+    end if
+    if(type_ct=='default') then
+      type_ct='uct_contact'
+      if(yinyang_enabled.and.typedivbfix=='ct') type_ct='uct_hll'
+    end if
 
     ! He_abundance is set in eos_list and accessed via eos%He_abundance
 
+  contains
+    subroutine read_mhd_list()
+      integer :: n
+      do n=1,size(files)
+        open(unitpar,file=trim(files(n)),status='old')
+        read(unitpar,mhd_list,end=111)
+111     close(unitpar)
+      end do
+    end subroutine read_mhd_list
   end subroutine mhd_read_params
+
+  ! Mesh and solver settings, the seam EMF and all user callbacks are now known.
+  subroutine mhd_set_yy_ct_defaults()
+    use mod_global_parameters
+    use mod_usr_methods, only: usr_set_B0, usr_set_ct_potential_B0, usr_set_J0
+    use mod_yinyang, only: yy_ct_covariant_seam_emf
+    logical :: has_potential, has_no_potential
+
+    has_potential=associated(usr_set_ct_potential_B0).and.associated(usr_set_J0)
+    has_no_potential=.not.(associated(usr_set_ct_potential_B0).or.associated(usr_set_J0).or.associated(usr_set_B0))
+    if(refine_max_level==1.and.type_ct=='uct_hll'.and.flux_method(1)==fs_hll.and. &
+       allow_ct_background.and.allow_ct_b1_split.and.B0field_forcefree.and. &
+       (has_potential.or.has_no_potential).and.(total_energy.or.mhd_internal_e).and. &
+       .not.(has_equi_rho_and_p.or.clean_initial_divb.or.reset_grid.or.limit_on_wold.or.any(loglimit(mag)))) then
+      ! B0field denotes allocated background storage. With no prescribed
+      ! potential the initial B00 is zero and the supplied field starts in B1.
+      b1_split_zero_potential=has_no_potential.and..not.B0field
+      B0field=.true.
+      mhd_b1_split=.true.
+      phys_get_flux => mhd_get_flux_split
+      phys_add_source_geom => mhd_add_source_geom_split
+      phys_step_boundary => mhd_refresh_b1_background
+    end if
+    if(mhd_b1_split.and.yy_ct_covariant_seam_emf.and.allow_ct_beta_blend) mhd_uct_beta_blend=.true.
+    if(yy_world_rank==0) write(*,'(a,l1,a,l1,a,l1)') &
+      'Yin-Yang CT: covariant EMF=',yy_ct_covariant_seam_emf,', B1 split=',mhd_b1_split, &
+      ', beta-weighted UCT=',mhd_uct_beta_blend
+  end subroutine mhd_set_yy_ct_defaults
 
   !> Write this module's parameters to a snapsoht
   subroutine mhd_write_info(fh)
@@ -367,15 +426,22 @@ contains
     integer, intent(in)                 :: fh
 
     integer                             :: er
-    integer, parameter                  :: n_par = 1
-    double precision                    :: values(n_par)
+    integer                             :: n_par
+    double precision                    :: values(4)
     integer, dimension(MPI_STATUS_SIZE) :: st
-    character(len=name_len)             :: names(n_par)
+    character(len=name_len)             :: names(4)
 
+    n_par = merge(4,1,b1_split_native_header)
     call MPI_FILE_WRITE(fh, n_par, 1, MPI_INTEGER, st, er)
 
     names(1) = "gamma"
     values(1) = eos%gamma
+    names(2) = 'b1_split'
+    values(2) = 1.d0
+    names(3) = "b1_split_nghost"
+    values(3) = dble(nghostcells)
+    names(4) = "b1_split_total_e"
+    values(4) = merge(1.d0,0.d0,total_energy)
     call MPI_FILE_WRITE(fh, values, n_par, MPI_DOUBLE_PRECISION, st, er)
     call MPI_FILE_WRITE(fh, names, n_par * name_len, MPI_CHARACTER, st, er)
   end subroutine mhd_write_info
@@ -849,8 +915,10 @@ contains
       phys_add_source_geom     => mhd_add_source_geom
     end if
     phys_add_source          => mhd_add_source
+    if(yinyang_enabled.and.type_divb==divb_ct) phys_set_scheme_defaults => mhd_set_yy_ct_defaults
     phys_check_params        => mhd_check_params
     phys_write_info          => mhd_write_info
+    if(mhd_b1_split) phys_step_boundary => mhd_refresh_b1_background
  
     if(mhd_internal_e) then
       phys_handle_small_values => mhd_handle_small_values_inte
@@ -912,8 +980,8 @@ contains
       case default
         call mpistop('choose average, uct_contact,or uct_hll for type_ct!')
       end select
-      if((total_energy.or.(yinyang_enabled.and.mhd_internal_e)).and..not.B0field.and..not.mhd_semirelativistic) &
-        phys_ct_sync_center => mhd_ct_sync_center
+      if((total_energy.or.(yinyang_enabled.and.mhd_internal_e)).and..not.mhd_semirelativistic.and. &
+         (.not.B0field.or.yinyang_enabled.or.mhd_b1_split)) phys_ct_sync_center => mhd_ct_sync_center
       phys_face_to_center => mhd_face_to_center
       phys_modify_wLR => mhd_modify_wLR
     else if(ndim>1) then
@@ -1487,10 +1555,55 @@ contains
 
   end function convert_vars_splitting
 
+  ! Complete time levels only: transfer B1 to the frozen field simultaneously
+  ! across the Cartesian domain or both Yin-Yang patches.
+  subroutine mhd_refresh_b1_background()
+    use mod_global_parameters
+    use mod_b0, only: rebuild_split_background
+    integer :: n,g,ierr
+    double precision :: beta,local_beta
+    double precision :: pressure(ixG^T),b1sq(ixM^T)
+
+    local_beta=huge(one)
+    do n=1,igridstail
+      g=igrids(n)
+      block=>ps(g)
+      b0i=0
+      call phys_get_pthermal(block%w,block%x,ixG^LL,ixM^LL,pressure)
+      b1sq=sum(block%w(ixM^T,mag(:))**2,dim=ndim+1)
+      where(b1sq>max(tiny(one),pressure(ixM^T)/5.d0))
+        b1sq=two*pressure(ixM^T)/b1sq
+      elsewhere
+        b1sq=huge(one)
+      end where
+      local_beta=min(local_beta,minval(b1sq))
+    end do
+    call MPI_ALLREDUCE(local_beta,beta,1,MPI_DOUBLE_PRECISION,MPI_MIN,MPI_COMM_WORLD,ierr)
+    if(beta>=10.d0) return
+    !$OMP PARALLEL DO PRIVATE(g) SCHEDULE(static)
+    do n=1,igridstail
+      g=igrids(n)
+      associate(s=>ps(g))
+        s%B01=s%B01+s%w(ixG^T,mag(:))
+        if(total_energy) s%w(ixG^T,e_)=s%w(ixG^T,e_)-half*sum(s%w(ixG^T,mag(:))**2,dim=ndim+1)
+        s%w(ixG^T,mag(:))=zero
+        if(stagger_grid) then
+          s%B01s=s%B01s+s%ws
+          s%ws=zero
+        end if
+        call rebuild_split_background(s)
+      end associate
+    end do
+    !$OMP END PARALLEL DO
+    if(merge(yy_world_rank,mype,yinyang_enabled)==0) &
+      write(*,'(a,i0,a,es13.5,a,es13.5)') 'B1_SPLIT_REFRESH it=',it,' t=',global_time,' beta1_min=',beta
+  end subroutine mhd_refresh_b1_background
+
   subroutine mhd_check_params
     use mod_global_parameters
     use mod_usr_methods
     use mod_geometry, only: coordinate, Cartesian, spherical, yinyang
+    use mod_yinyang, only: yy_ct_covariant_seam_emf
     use mod_convert, only: add_convert_method
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     use mod_particles, only: particles_init, particles_eta, particles_etah
@@ -1500,6 +1613,38 @@ contains
 
     double precision :: a,b,Xfrac,Yfrac
     integer :: yy_adjust_local,yy_adjust_global
+
+    if(mhd_uct_beta_blend) then
+      if(.not.mhd_b1_split.or.type_divb/=divb_ct.or.type_ct/='uct_hll'.or. &
+         .not.yinyang_enabled.or..not.yy_ct_covariant_seam_emf) &
+        call mpistop('Beta-weighted UCT requires Yin-Yang split-field CT with covariant seam EMF')
+    end if
+
+    if(mhd_b1_split) then
+      if(ndim/=3.or.ndir/=3.or.refine_max_level/=1.or.lb_automatic.or.local_timestep.or. &
+         internalboundary.or.clean_initial_divb.or.reset_grid) &
+        call mpistop('B1 splitting requires fixed 3-D grids and global timesteps')
+      if(coordinate/=Cartesian.and.coordinate/=spherical.and.coordinate/=yinyang) &
+        call mpistop('B1 splitting supports Cartesian, spherical, and Yin-Yang geometry')
+      if(.not.B0field.or..not.B0field_forcefree.or..not.mhd_energy.or. &
+         .not.(total_energy.or.mhd_internal_e).or.has_equi_rho_and_p) &
+        call mpistop('B1 splitting requires a potential B00 and an evolved energy')
+      if(mhd_semirelativistic.or.mhd_hall.or.mhd_ambipolar.or.mhd_eta/=zero.or. &
+         mhd_eta_hyper/=zero.or.mhd_etah/=zero.or.mhd_magnetofriction.or. &
+         mhd_uawsom.or.use_particles) &
+        call mpistop('B1 splitting requires classical ideal induction')
+      if(type_divb/=divb_ct.and.type_divb/=divb_glm) &
+        call mpistop('B1 splitting requires CT or GLM')
+      if(any(flux_method(1:refine_max_level)/=fs_hll).or. &
+         (type_divb==divb_ct.and.type_ct/='uct_hll')) &
+        call mpistop('B1 splitting requires HLL and UCT-HLL for CT')
+      if(t_stepper==twostep.and.t_integrator==Predictor_Corrector) then
+        if(any(typepred1(1:refine_max_level)/=fs_hll)) &
+          call mpistop('B1 splitting requires an HLL predictor')
+      end if
+      if(any(loglimit(mag(:))).or.limit_on_wold) &
+        call mpistop('B1 splitting uses unlimited current magnetic slopes')
+    end if
 
     if(mhd_hollweg_heat_flux) then
       if(coordinate/=spherical.and.coordinate/=yinyang) &
@@ -1517,7 +1662,7 @@ contains
         call mpistop("Hollweg heat flux requires eos_type='FI' and gamma>1")
       if(.not.ieee_is_finite(eos%He_abundance).or.eos%He_abundance<0.d0) &
         call mpistop('Hollweg heat flux requires a finite nonnegative He_abundance')
-      if(B0field.or.mhd_hall.or.mhd_semirelativistic.or. &
+      if((B0field.and..not.mhd_b1_split).or.mhd_hall.or.mhd_semirelativistic.or. &
          mhd_uawsom.or.mhd_radiation_fld.or.mhd_magnetofriction) &
         call mpistop('Unsupported MHD option with Hollweg heat flux')
       if(mhd_trac.and.mhd_trac_type/=2) call mpistop('Hollweg heat flux supports LTRAC (mhd_trac_type=2)')
@@ -1558,6 +1703,13 @@ contains
         if(.not.mhd_glm.or.type_divb/=divb_glm.or..not.mhd_energy.or. &
            .not.(total_energy.or.mhd_internal_e)) &
           call mpistop('Yin-Yang GLM requires total or internal energy')
+      end if
+      if(B0field) then
+        if(.not.B0field_forcefree.or.has_equi_rho_and_p.or.mhd_semirelativistic.or. &
+           (mhd_hyperbolic_tc.and..not.mhd_b1_split)) &
+          call mpistop('Yin-Yang B0 requires classical potential-field CT')
+        if((stagger_grid.and.type_ct/='uct_hll').or.any(flux_method(1:refine_max_level)/=fs_hll)) &
+          call mpistop('Yin-Yang B0 requires HLL and UCT-HLL')
       end if
       if(mhd_hyperbolic_tc.and.mhd_hyperbolic_tc_use_perp) &
         call mpistop('Yin-Yang hyperbolic conduction requires field-aligned heat flux')
@@ -3240,6 +3392,7 @@ contains
     double precision :: rho, inv_rho, cfast2, AvMinCs2, b2, kmax
     double precision :: cs2(ixI^S)
     double precision :: radius, half_dr, collisional, collisionless, cmax_other_face
+    double precision :: physical(ndir)
     integer :: ix^D
 
     if(mhd_hollweg_heat_flux) then
@@ -3249,12 +3402,14 @@ contains
         half_dr=0.d0
         if(idim==1) half_dr=0.5d0*block%dx(ix^D,1)
         call mhd_hollweg_weights(radius+half_dr,collisional,collisionless)
+        physical=w(ix^D,mag(:))
+        if(mhd_b1_split) physical=physical+block%B0(ix^D,:,0)
         cmax(ix^D)=mhd_hollweg_signal(w(ix^D,rho_),w(ix^D,p_),w(ix^D,mom(idim)), &
-          w(ix^D,mag(1:ndir)),w(ix^D,qpar_),idim,collisional,collisionless)
+          physical,w(ix^D,qpar_),idim,collisional,collisionless)
         if(idim==1) then
           call mhd_hollweg_weights(radius-half_dr,collisional,collisionless)
           cmax_other_face=mhd_hollweg_signal(w(ix^D,rho_),w(ix^D,p_),w(ix^D,mom(idim)), &
-            w(ix^D,mag(1:ndir)),w(ix^D,qpar_),idim,collisional,collisionless)
+            physical,w(ix^D,qpar_),idim,collisional,collisionless)
           cmax(ix^D)=max(cmax(ix^D),cmax_other_face)
         end if
      {end do\}
@@ -3799,6 +3954,7 @@ contains
     !!double precision :: invtaucL(ixI^S),invtaucR(ixI^S),invtauc
     double precision :: umean, dmean, tmp1, tmp2, tmp3
     double precision :: radius, collisional, collisionless, speed_left, speed_right
+    double precision :: static(ndir),rebased(ndir),Bleft(ndir),Bright(ndir)
     integer :: ix^D
 
     if(mhd_hollweg_heat_flux) then
@@ -3806,10 +3962,18 @@ contains
         radius=x(ix^D,1)
         if(idim==1) radius=radius+0.5d0*block%dx(ix^D,1)
         call mhd_hollweg_weights(radius,collisional,collisionless)
+        Bleft=wLp(ix^D,mag(:))
+        Bright=wRp(ix^D,mag(:))
+        if(mhd_b1_split) then
+          call mhd_b1_split_face_background(ix^D,idim,-1,static,rebased)
+          Bleft=Bleft+static+rebased
+          call mhd_b1_split_face_background(ix^D,idim,+1,static,rebased)
+          Bright=Bright+static+rebased
+        end if
         speed_left=mhd_hollweg_signal(wLp(ix^D,rho_),wLp(ix^D,p_),wLp(ix^D,mom(idim)), &
-          wLp(ix^D,mag(1:ndir)),wLp(ix^D,qpar_),idim,collisional,collisionless)
+          Bleft,wLp(ix^D,qpar_),idim,collisional,collisionless)
         speed_right=mhd_hollweg_signal(wRp(ix^D,rho_),wRp(ix^D,p_),wRp(ix^D,mom(idim)), &
-          wRp(ix^D,mag(1:ndir)),wRp(ix^D,qpar_),idim,collisional,collisionless)
+          Bright,wRp(ix^D,qpar_),idim,collisional,collisionless)
         cmax(ix^D,1)=max(speed_left,speed_right)
         if(H_correction) cmax(ix^D,1)=max(cmax(ix^D,1),Hspeed(ix^D,1))
         if(present(cmin)) cmin(ix^D,1)=-cmax(ix^D,1)
@@ -3821,8 +3985,8 @@ contains
     case (1)
       ! This implements formula (10.52) from "Riemann Solvers and Numerical
       ! Methods for Fluid Dynamics" by Toro.
-      call mhd_get_csound_prim(wLp,x,ixI^L,ixO^L,idim,csoundL)
-      call mhd_get_csound_prim(wRp,x,ixI^L,ixO^L,idim,csoundR)
+      call mhd_get_csound_prim(wLp,x,ixI^L,ixO^L,idim,csoundL,-1)
+      call mhd_get_csound_prim(wRp,x,ixI^L,ixO^L,idim,csoundR,+1)
       !!if(mhd_radiation_fld.and.fld_bound_diff)then
       !!   call fld_get_local_invtauc(wLp,ixI^L,ixO^L,{dxlevel(^D)},x,invtaucL,fld_fl)
       !!   call fld_get_local_invtauc(wRp,ixI^L,ixO^L,{dxlevel(^D)},x,invtaucR,fld_fl)
@@ -3866,7 +4030,7 @@ contains
       end if
     case (2)
       wmean(ixO^S,1:nwflux)=0.5d0*(wLp(ixO^S,1:nwflux)+wRp(ixO^S,1:nwflux))
-      call mhd_get_csound_prim(wmean,x,ixI^L,ixO^L,idim,csoundR)
+      call mhd_get_csound_prim(wmean,x,ixI^L,ixO^L,idim,csoundR,0)
       !!if(mhd_radiation_fld.and.fld_bound_diff)then
       !!   call fld_get_local_invtauc(wmean,ixI^L,ixO^L,{dxlevel(^D)},x,invtaucL,fld_fl)
       !!endif
@@ -3895,8 +4059,8 @@ contains
       end if
     case (3)
       ! Miyoshi 2005 JCP 208, 315 equation (67)
-      call mhd_get_csound_prim(wLp,x,ixI^L,ixO^L,idim,csoundL)
-      call mhd_get_csound_prim(wRp,x,ixI^L,ixO^L,idim,csoundR)
+      call mhd_get_csound_prim(wLp,x,ixI^L,ixO^L,idim,csoundL,-1)
+      call mhd_get_csound_prim(wRp,x,ixI^L,ixO^L,idim,csoundR,+1)
       !!if(mhd_radiation_fld.and.fld_bound_diff)then
       !!   call fld_get_local_invtauc(wLp,ixI^L,ixO^L,{dxlevel(^D)},x,invtaucL,fld_fl)
       !!   call fld_get_local_invtauc(wRp,ixI^L,ixO^L,{dxlevel(^D)},x,invtaucR,fld_fl)
@@ -4195,7 +4359,7 @@ contains
   end subroutine mhd_get_csrad2_prim
 
   !> Calculate fast magnetosonic wave speed
-  subroutine mhd_get_csound_prim(w,x,ixI^L,ixO^L,idim,csound)
+  subroutine mhd_get_csound_prim(w,x,ixI^L,ixO^L,idim,csound,face_side)
     use mod_global_parameters
     use mod_usr_methods, only: usr_set_adiab, usr_set_gamma
     use mod_fld, only: fld_bound_diff
@@ -4203,6 +4367,8 @@ contains
     integer, intent(in)          :: ixI^L, ixO^L, idim
     double precision, intent(in) :: w(ixI^S, nw), x(ixI^S,1:ndim)
     double precision, intent(out):: csound(ixO^S)
+    integer, optional, intent(in) :: face_side
+    double precision :: static(ndir),rebased(ndir),physical(ndir)
 
     double precision :: adiabs(ixI^S), gammas(ixI^S)
     double precision :: inv_rho, cfast2, AvMinCs2, b2, kmax
@@ -4241,10 +4407,18 @@ contains
         else
           cs2(ix^D)=gammas(ix^D)*adiabs(ix^D)*w(ix^D,rho_)**(gammas(ix^D)-1.d0)
         end if
-        b2=(^C&(w(ix^D,b^C_)+block%B0(ix^D,^C,b0i))**2+)
-        cfast2=b2*inv_rho+cs2(ix^D)
-        AvMinCs2=cfast2**2-4.0d0*cs2(ix^D)*(w(ix^D,mag(idim))+&
-         block%B0(ix^D,idim,b0i))**2*inv_rho
+        if(mhd_b1_split.and.present(face_side)) then
+          call mhd_b1_split_face_background(ix^D,idim,face_side,static,rebased)
+          physical=w(ix^D,mag(:))+static+rebased
+          b2=sum(physical**2)
+          cfast2=b2*inv_rho+cs2(ix^D)
+          AvMinCs2=cfast2**2-4.0d0*cs2(ix^D)*physical(idim)**2*inv_rho
+        else
+          b2=(^C&(w(ix^D,b^C_)+block%B0(ix^D,^C,b0i))**2+)
+          cfast2=b2*inv_rho+cs2(ix^D)
+          AvMinCs2=cfast2**2-4.0d0*cs2(ix^D)*(w(ix^D,mag(idim))+&
+           block%B0(ix^D,idim,b0i))**2*inv_rho
+        end if
         if(AvMinCs2<zero) AvMinCs2=zero
         csound(ix^D)=sqrt(half*(cfast2+sqrt(AvMinCs2)))
         if(mhd_hall) then
@@ -4745,6 +4919,40 @@ contains
   !>                         B0field=T and has_equi_rho_and_p=F for total_energy=T
   !>                         B0field=F and has_equi_rho_and_p=T for total_energy=T
   !>                         B0field=T and has_equi_rho_and_p=T for total_energy=T
+  ! Unlimited physical face traces indexed by the cell on the lower side.
+  ! side=-1 for the lower cell and +1 for the upper cell; side=0 returns
+  ! their average for solvers using the mean state.
+  subroutine mhd_b1_split_face_background(ix^D,dir,side,static,rebased)
+    use mod_global_parameters
+    integer, intent(in) :: ix^D,dir,side
+    double precision, intent(out) :: static(ndir),rebased(ndir)
+    integer :: jx^D,lx^D,rx^D
+    double precision :: wx
+
+    static=zero
+    rebased=zero
+    if(side<=0) then
+      lx^D=ix^D-kr(dir,^D); rx^D=ix^D+kr(dir,^D);
+      wx=half*block%dx(ix^D,dir)/(block%x(rx^D,dir)-block%x(lx^D,dir))
+      static=block%B00(ix^D,:,0)+wx*(block%B00(rx^D,:,0)-block%B00(lx^D,:,0))
+      rebased=block%B01(ix^D,:)+wx*(block%B01(rx^D,:)-block%B01(lx^D,:))
+    end if
+    if(side>=0) then
+      jx^D=ix^D+kr(dir,^D); rx^D=jx^D+kr(dir,^D);
+      wx=half*block%dx(jx^D,dir)/(block%x(rx^D,dir)-block%x(ix^D,dir))
+      static=static+block%B00(jx^D,:,0)-wx*(block%B00(rx^D,:,0)-block%B00(ix^D,:,0))
+      rebased=rebased+block%B01(jx^D,:)-wx*(block%B01(rx^D,:)-block%B01(ix^D,:))
+    end if
+    if(side==0) then
+      static=half*static
+      rebased=half*rebased
+    end if
+    ! Keep the potential normal trace single-valued. The frozen normal
+    ! field is also single-valued for CT and uses the stored native face.
+    static(dir)=block%B00(ix^D,dir,dir)
+    if(stagger_grid) rebased(dir)=block%B01s(ix^D,dir)
+  end subroutine mhd_b1_split_face_background
+
   subroutine mhd_get_flux_split(wC,w,x,ixI^L,ixO^L,idim,f)
     use mod_global_parameters
     use mod_geometry
@@ -4759,6 +4967,8 @@ contains
 
     double precision             :: vHall(ixI^S,1:ndir)
     double precision             :: ptotal, btotal(ixO^S,1:ndir)
+    double precision             :: static(ndir),rebased(ndir),frozen(ndir)
+    double precision             :: radius,collisional,collisionless,frozen_pressure
     double precision             :: nperp(ixI^S,1:ndir)
     double precision             :: uawsom_zeta(ixI^S), uawsom_radius(ixI^S)
     double precision             :: uawsom_lperp(ixI^S), uawsom_denom
@@ -4780,7 +4990,19 @@ contains
 
       ptotal=w(ix^D,p_)+half*(^C&w(ix^D,b^C_)**2+)
 
-      if(B0field) then
+      if(mhd_b1_split) then
+        call mhd_b1_split_face_background(ix^D,idim,b1_split_face_side,static,rebased)
+        frozen=static+rebased
+        btotal(ix^D,:)=w(ix^D,mag(:))+frozen
+        ptotal=ptotal+sum(w(ix^D,mag(:))*frozen)
+        ! Tensor difference written with the physical residual B01+B1
+        ! to avoid subtracting nearly equal strong-field stresses.
+        frozen_pressure=half*sum(rebased*(frozen+static))
+        rebased=rebased+w(ix^D,mag(:))
+        f(ix^D,mom(:))=wC(ix^D,mom(idim))*w(ix^D,mom(:)) &
+          -btotal(ix^D,idim)*rebased-rebased(idim)*static
+        f(ix^D,mom(idim))=f(ix^D,mom(idim))+ptotal+frozen_pressure
+      else if(B0field) then
         ^C&btotal(ix^D,^C)=w(ix^D,b^C_)+block%B0(ix^D,^C,idim)\
         ptotal=ptotal+(^C&w(ix^D,b^C_)*block%B0(ix^D,^C,idim)+)
         ! Get flux of momentum and magnetic field
@@ -4826,6 +5048,8 @@ contains
         f(ix^D,mag(idim))=w(ix^D,psi_)
         !f_i[psi]=Ch^2*b_{i} Eq. 24e and Eq. 38c Dedner et al 2002 JCP, 175, 645
         f(ix^D,psi_) = cmax_global**2*w(ix^D,mag(idim))
+        if(mhd_b1_split) f(ix^D,psi_)=cmax_global**2* &
+          (btotal(ix^D,idim)-block%B00(ix^D,idim,idim))
      {end do\}
     end if
 
@@ -4871,7 +5095,17 @@ contains
      {end do\}
     end do
 
-    if(mhd_hyperbolic_tc) then
+    if(mhd_b1_split.and.mhd_hollweg_heat_flux) then
+     {do ix^DB=ixOmin^DB,ixOmax^DB\}
+        radius=x(ix^D,1)
+        if(idim==1) radius=radius+half*block%dx(ix^D,1)
+        call mhd_hollweg_weights(radius,collisional,collisionless)
+        bunit_tc=B_unit_vector(btotal(ix^D,:))
+        f(ix^D,e_)=f(ix^D,e_)+collisional*w(ix^D,qpar_)*bunit_tc(idim)+ &
+          collisionless*hollweg_pressure_factor*w(ix^D,p_)*w(ix^D,mom(idim))
+        f(ix^D,qpar_)=zero
+     {end do\}
+    else if(mhd_hyperbolic_tc) then
      {do ix^DB=ixOmin^DB,ixOmax^DB\}
         bunit_tc=B_unit_vector(btotal(ix^D,1:ndir))
         f(ix^D,e_)=f(ix^D,e_)+w(ix^D,qpar_)*bunit_tc(idim)
@@ -6219,6 +6453,7 @@ contains
   !> Source terms after split off time-independent magnetic field
   subroutine add_source_B0split(qdt,dtfactor,ixI^L,ixO^L,wCT,w,x,wCTprim)
     use mod_global_parameters
+    use mod_geometry, only: curlvector
 
     integer, intent(in) :: ixI^L, ixO^L
     double precision, intent(in) :: qdt, dtfactor,wCT(ixI^S,1:nw), x(ixI^S,1:ndim)
@@ -6226,7 +6461,8 @@ contains
     double precision, intent(inout) :: w(ixI^S,1:nw)
 
     double precision :: a(ixI^S,3), b(ixI^S,3), axb(ixI^S,3)
-    integer :: idir
+    double precision :: frozen_current(ixI^S,3)
+    integer :: idir,idirmin
 
     a=0.d0
     b=0.d0
@@ -6256,7 +6492,8 @@ contains
       ! for free-free field -(vxB0) dot J0 =0
       b(ixO^S,:)=wCTprim(ixO^S,mag(:))
       ! store full magnetic field B0+B1 in b
-      if((.not.B0field_forcefree).and.(.not.has_equi_rho_and_p)) b(ixO^S,:)=b(ixO^S,:)+block%B0(ixO^S,:,0)
+      if(mhd_b1_split.or.((.not.B0field_forcefree).and.(.not.has_equi_rho_and_p))) &
+        b(ixO^S,:)=b(ixO^S,:)+block%B0(ixO^S,:,0)
       ! store velocity in a
       a(ixI^S,1:ndir)=wCTprim(ixI^S,mom(1:ndir))
       ! -E = a x b
@@ -6273,6 +6510,11 @@ contains
       do idir=7-2*ndir,3
         w(ixO^S,e_)=w(ixO^S,e_)-axb(ixO^S,idir)*block%J0(ixO^S,idir)
       end do
+      if(mhd_b1_split) then
+        ! The frozen-background energy source is -curl(B0) dot (v x B).
+        call curlvector(block%B01(ixI^S,:),ixI^L,ixO^L,frozen_current,idirmin,1,3)
+        w(ixO^S,e_)=w(ixO^S,e_)-sum(axb(ixO^S,:)*frozen_current(ixO^S,:),dim=ndim+1)
+      end if
       if(mhd_hall) then
          ! store hall velocity in a, only partial current is needed
          call mhd_getv_Hall(wCT,x,ixI^L,ixO^L,a,.true.)
@@ -6824,7 +7066,7 @@ contains
       end if
     end if
 
-    if(mhd_glm_extended) then
+    if(mhd_glm_extended.or.mhd_b1_split) then
       if(B0field) then
         Ba(ixO^S,1:ndir)=wCT(ixO^S,mag(1:ndir))+block%B0(ixO^S,1:ndir,0)
       else
@@ -6851,6 +7093,14 @@ contains
       do idir=1,ndir
         w(ixO^S,mom(idir))=w(ixO^S,mom(idir))-qdt*Ba(ixO^S,idir)*divb(ixO^S)
       end do
+      if(mhd_b1_split) then
+        do idir=1,ndir
+          gradPsi(ixO^S)=wCT(ixO^S,mom(idir))/wCT(ixO^S,rho_)
+          w(ixO^S,mag(idir))=w(ixO^S,mag(idir))-qdt*gradPsi(ixO^S)*divb(ixO^S)
+          if(total_energy) w(ixO^S,e_)=w(ixO^S,e_) &
+            -qdt*gradPsi(ixO^S)*wCT(ixO^S,mag(idir))*divb(ixO^S)
+        end do
+      end if
     end if
 
     if (fix_small_values) call mhd_handle_small_values(.false.,w,x,ixI^L,ixO^L,'add_source_glm')
@@ -7036,6 +7286,7 @@ contains
 
     ! For ndir=2 only 3rd component of J can exist, ndir=1 is impossible for MHD
     double precision :: current(ixI^S,7-2*ndir:3)
+    double precision :: frozen_current(ixI^S,3)
     integer :: idir, idirmin0
 
     idirmin0 = 7-2*ndir
@@ -7044,6 +7295,10 @@ contains
 
     if(B0field) current(ixO^S,idirmin0:3)=current(ixO^S,idirmin0:3)+&
         block%J0(ixO^S,idirmin0:3)
+    if(mhd_b1_split) then
+      call curlvector(block%B01(ixI^S,:),ixI^L,ixO^L,frozen_current,idirmin,1,3)
+      current(ixO^S,:)=current(ixO^S,:)+frozen_current(ixO^S,:)
+    end if
   end subroutine get_current
 
   !> If resistivity is not zero, check diffusion time limit for dt and similar other effects
@@ -7492,6 +7747,8 @@ contains
     double precision, intent(inout) :: wCT(ixI^S,1:nw),wprim(ixI^S,1:nw),w(ixI^S,1:nw)
 
     double precision :: tmp,tmp1,tmp2,invr,cot
+    double precision :: delta_stress(3,3),frozen(3),static(3)
+    integer :: idir,jdir
     double precision :: adiabs(ixI^S), gammas(ixI^S)
     integer          :: ix^D
     integer :: mr_,mphi_ ! Polar var. names
@@ -7616,6 +7873,21 @@ contains
         end if
         }
         {^IFTHREEC
+        if(mhd_b1_split) then
+          ! Geometric source of the frozen stress retained in the momentum flux.
+          frozen=block%B0(ix^D,:,0)
+          static=block%B00(ix^D,:,0)
+          tmp=half*sum(block%B01(ix^D,:)*(frozen+static))
+          do idir=1,3
+            do jdir=1,3
+              delta_stress(idir,jdir)=-block%B01(ix^D,idir)*frozen(jdir)-static(idir)*block%B01(ix^D,jdir)
+            end do
+            delta_stress(idir,idir)=delta_stress(idir,idir)+tmp
+          end do
+          w(ix^D,mom(1))=w(ix^D,mom(1))+invr*(delta_stress(2,2)+delta_stress(3,3))
+          w(ix^D,mom(2))=w(ix^D,mom(2))+invr*(-delta_stress(1,2)+cot*delta_stress(3,3))
+          w(ix^D,mom(3))=w(ix^D,mom(3))-invr*(delta_stress(1,3)+cot*delta_stress(2,3))
+        end if
         ! m2
         if(B0field) then
           w(ix^D,mom(2))=w(ix^D,mom(2))+invr*((tmp1+tmp2)*cot-wprim(ix^D,m1_)*wCT(ix^D,m2_)&
@@ -7645,12 +7917,12 @@ contains
           w(ix^D,mom(3))=w(ix^D,mom(3))-invr*&
                (wprim(ix^D,m3_)*wCT(ix^D,m1_) &
                -wprim(ix^D,b3_)*wprim(ix^D,b1_) &
-            +block%B0(ix^D,1,0)*wprim(ix^D,b3_) &
-            +wprim(ix^D,b1_)*block%B0(ix^D,3,0) &
+               -block%B0(ix^D,1,0)*wprim(ix^D,b3_) &
+               -wprim(ix^D,b1_)*block%B0(ix^D,3,0) &
               +(wprim(ix^D,m2_)*wCT(ix^D,m3_) &
                -wprim(ix^D,b2_)*wprim(ix^D,b3_) &
-            +block%B0(ix^D,2,0)*wprim(ix^D,b3_) &
-            +wprim(ix^D,b2_)*block%B0(ix^D,3,0))*cot)
+               -block%B0(ix^D,2,0)*wprim(ix^D,b3_) &
+               -wprim(ix^D,b2_)*block%B0(ix^D,3,0))*cot)
         else
           w(ix^D,mom(3))=w(ix^D,mom(3))-invr*&
                (wprim(ix^D,m3_)*wCT(ix^D,m1_) &
@@ -7748,11 +8020,15 @@ contains
     double precision, intent(inout) :: wLp(ixI^S,1:nw), wRp(ixI^S,1:nw)
     type(state)                     :: s
 
-    double precision :: dB
+    double precision :: dB,bface,bLeft,bRight,static(ndir),frozenL(ndir),frozenR(ndir)
     integer :: ix^D, saved_b0i
 
     if(stagger_grid) then
      {do ix^DB=ixOmin^DB,ixOmax^DB\}
+        if(mhd_b1_split.and.total_energy) then
+          wLC(ix^D,e_)=wLC(ix^D,e_)+half*(s%ws(ix^D,idir)**2-wLC(ix^D,mag(idir))**2)
+          wRC(ix^D,e_)=wRC(ix^D,e_)+half*(s%ws(ix^D,idir)**2-wRC(ix^D,mag(idir))**2)
+        end if
         wLC(ix^D,mag(idir))=s%ws(ix^D,idir)
         wRC(ix^D,mag(idir))=s%ws(ix^D,idir)
         wLp(ix^D,mag(idir))=s%ws(ix^D,idir)
@@ -7766,16 +8042,29 @@ contains
       ! for the normal B component and Psi in the GLM-MHD system.
       ! 23/04/2013 Oliver Porth
      {do ix^DB=ixOmin^DB,ixOmax^DB\}
-        dB=wRp(ix^D,mag(idir))-wLp(ix^D,mag(idir))
-        wLp(ix^D,mag(idir))=half*(wRp(ix^D,mag(idir))+wLp(ix^D,mag(idir))-(wRp(ix^D,psi_)-wLp(ix^D,psi_))/cmax_global)
+        bLeft=wLp(ix^D,mag(idir))
+        bRight=wRp(ix^D,mag(idir))
+        if(mhd_b1_split) then
+          call mhd_b1_split_face_background(ix^D,idir,-1,static,frozenL)
+          call mhd_b1_split_face_background(ix^D,idir,+1,static,frozenR)
+          bLeft=bLeft+frozenL(idir)
+          bRight=bRight+frozenR(idir)
+        end if
+        dB=bRight-bLeft
+        bface=half*(bRight+bLeft-(wRp(ix^D,psi_)-wLp(ix^D,psi_))/cmax_global)
         wLp(ix^D,psi_)=half*(wRp(ix^D,psi_)+wLp(ix^D,psi_)-dB*cmax_global)
-        wRp(ix^D,mag(idir))=wLp(ix^D,mag(idir))
+        wLp(ix^D,mag(idir))=bface
+        wRp(ix^D,mag(idir))=bface
+        if(mhd_b1_split) then
+          wLp(ix^D,mag(idir))=bface-frozenL(idir)
+          wRp(ix^D,mag(idir))=bface-frozenR(idir)
+        end if
         wRp(ix^D,psi_)=wLp(ix^D,psi_)
         if(total_energy .and. .not.mhd_semirelativistic) then
           wRC(ix^D,e_)=wRC(ix^D,e_)-half*wRC(ix^D,mag(idir))**2
           wLC(ix^D,e_)=wLC(ix^D,e_)-half*wLC(ix^D,mag(idir))**2
         end if
-        wRC(ix^D,mag(idir))=wLp(ix^D,mag(idir))
+        wRC(ix^D,mag(idir))=wRp(ix^D,mag(idir))
         wRC(ix^D,psi_)=wLp(ix^D,psi_)
         wLC(ix^D,mag(idir))=wLp(ix^D,mag(idir))
         wLC(ix^D,psi_)=wLp(ix^D,psi_)
@@ -8775,9 +9064,14 @@ contains
     double precision                   :: btilR(ixI^S,ndim)
     double precision                   :: cp(ixI^S,2)
     double precision                   :: cm(ixI^S,2)
+    double precision                   :: bjump(ixI^S,2),jumpL(ixI^S),jumpR(ixI^S)
+    double precision, allocatable      :: btotal_sq(:^D&)
+    double precision                   :: b0at1,b0at2
+    logical                            :: potential_split
     ! non-ideal electric field on cell edges
     double precision, dimension(ixI^S,sdim:3) :: E_resi, E_ambi
     integer                            :: hxC^L,ixC^L,ixCp^L,jxC^L,ixCm^L
+    integer                            :: ixBeta^L
     integer                            :: idim1,idim2,idir,ix^D
 
     associate(bfaces=>s%ws,bfacesCT=>sCT%ws,x=>s%x,vbarC=>vcts%vbarC,cbarmin=>vcts%cbarmin,&
@@ -8793,6 +9087,14 @@ contains
     ! idim1: directions in which we already performed the reconstruction
     ! idim2: directions in which we perform the reconstruction
 
+    potential_split=B0field.and.(yinyang_enabled.or.mhd_b1_split)
+    if(mhd_uct_beta_blend) then
+      ! sCT owns the stage's synchronized CT cell field B1 and B0=B00+B01.
+      ! wp is the primitive conversion of that same stage, including p_.
+      ixBeta^L=ixO^L^LADD1;
+      allocate(btotal_sq(ixBeta^S))
+      btotal_sq=sum((wp(ixBeta^S,mag(:))+sCT%B0(ixBeta^S,:,0))**2,dim=ndim+1)
+    end if
     ! if there is resistivity, get eta J
     if(mhd_eta/=zero) call get_resistive_electric_field(ixI^L,ixO^L,wp,sCT,s,E_resi)
 
@@ -8819,7 +9121,7 @@ contains
       jxC^L=ixC^L+kr(idim1,^D);
       ixCp^L=ixC^L+kr(idim2,^D);
 
-      if(type_limiter(block%level)==limiter_minmod.and..not.B0field) then
+      if(type_limiter(block%level)==limiter_minmod.and.(.not.B0field.or.potential_split)) then
         call reconstruct_edge_pair(ixI^L,ixC^L,idim2,vbarC(ixI^S,idim1,1),bfacesCT(ixI^S,idim1), &
           vtilL(ixI^S,2),vtilR(ixI^S,2),btilL(ixI^S,idim1),btilR(ixI^S,idim1))
         call reconstruct_edge_pair(ixI^L,ixC^L,idim1,vbarC(ixI^S,idim2,2),bfacesCT(ixI^S,idim2), &
@@ -8835,7 +9137,7 @@ contains
         ! Reconstruct magnetic fields
         ! Eventhough the arrays are larger, reconstruct works with
         ! the limits ixG.
-        if(B0field) then
+        if(B0field.and..not.potential_split) then
           bfacetot(ixI^S,idim1)=bfacesCT(ixI^S,idim1)+block%B0(ixI^S,idim1,idim1)
           bfacetot(ixI^S,idim2)=bfacesCT(ixI^S,idim2)+block%B0(ixI^S,idim2,idim2)
         else
@@ -8850,6 +9152,27 @@ contains
 
       end if
 
+      if(mhd_b1_split) then
+        call reconstruct_b1_edge(idim2,idim1)
+        call reconstruct_b1_edge(idim1,idim2)
+      end if
+
+      ! Use the static-potential UCT limiter on the native nonpotential face
+      ! field. Keep the split magnetic traces for the transport terms.
+      if(mhd_b1_split.and.mhd_uct_beta_blend) then
+        bfacetot(ixI^S,idim2)=sCT%B01s(ixI^S,idim2)+bfacesCT(ixI^S,idim2)
+        call reconstruct(ixI^L,ixC^L,idim1,bfacetot(ixI^S,idim2),jumpL,jumpR)
+        bjump(ixC^S,1)=jumpR(ixC^S)-jumpL(ixC^S)
+        bfacetot(ixI^S,idim1)=sCT%B01s(ixI^S,idim1)+bfacesCT(ixI^S,idim1)
+        call reconstruct(ixI^L,ixC^L,idim2,bfacetot(ixI^S,idim1),jumpL,jumpR)
+        bjump(ixC^S,2)=jumpR(ixC^S)-jumpL(ixC^S)
+      else
+        bjump(ixC^S,1)=btilR(ixC^S,idim2)-btilL(ixC^S,idim2)
+        bjump(ixC^S,2)=btilR(ixC^S,idim1)-btilL(ixC^S,idim1)
+      end if
+
+      if(mhd_uct_beta_blend) call blend_uct_jumps()
+
       ! Take the maximum characteristic
 
       cm(ixC^S,1)=max(cbarmin(ixCp^S,idim1),cbarmin(ixC^S,idim1))
@@ -8862,13 +9185,26 @@ contains
       ! Calculate eletric field
       fE(ixC^S,idir)=-(cp(ixC^S,1)*vtilL(ixC^S,1)*btilL(ixC^S,idim2) &
                      + cm(ixC^S,1)*vtilR(ixC^S,1)*btilR(ixC^S,idim2) &
-                     - cp(ixC^S,1)*cm(ixC^S,1)*(btilR(ixC^S,idim2)-btilL(ixC^S,idim2)))&
+                     - cp(ixC^S,1)*cm(ixC^S,1)*bjump(ixC^S,1))&
                      /(cp(ixC^S,1)+cm(ixC^S,1)) &
                      +(cp(ixC^S,2)*vtilL(ixC^S,2)*btilL(ixC^S,idim1) &
                      + cm(ixC^S,2)*vtilR(ixC^S,2)*btilR(ixC^S,idim1) &
-                     - cp(ixC^S,2)*cm(ixC^S,2)*(btilR(ixC^S,idim1)-btilL(ixC^S,idim1)))&
+                     - cp(ixC^S,2)*cm(ixC^S,2)*bjump(ixC^S,2))&
                      /(cp(ixC^S,2)+cm(ixC^S,2))
 
+      ! The stationary field contributes to -v x B, with one common B0
+      ! sample per edge.
+      if(potential_split) then
+        {^IFTHREED
+        {do ix^DB=ixCmin^DB,ixCmax^DB\}
+          b0at1=half*(block%B0(ix^D,idim1,idim1)+block%B0(ix^D+kr(idim2,^D),idim1,idim1))
+          b0at2=half*(block%B0(ix^D,idim2,idim2)+block%B0(ix^D+kr(idim1,^D),idim2,idim2))
+          fE(ix^D,idir)=fE(ix^D,idir) &
+            -b0at2*(cp(ix^D,1)*vtilL(ix^D,1)+cm(ix^D,1)*vtilR(ix^D,1))/(cp(ix^D,1)+cm(ix^D,1)) &
+            +b0at1*(cp(ix^D,2)*vtilL(ix^D,2)+cm(ix^D,2)*vtilR(ix^D,2))/(cp(ix^D,2)+cm(ix^D,2))
+        {end do\}
+        }
+      end if
       ! add resistive electric field at cell edges E=-vxB+eta J
       if(mhd_eta/=zero) fE(ixC^S,idir)=fE(ixC^S,idir)+E_resi(ixC^S,idir)
       ! add ambipolar electric field
@@ -8889,7 +9225,67 @@ contains
       call usr_set_electric_field(ixI^L,ixO^L,qt,qdt,fE,sCT)
 
     end associate
+
+  contains
+
+    subroutine blend_uct_jumps()
+      integer :: cell^D,step1^D,step2^D
+      double precision :: twice_p,b_sq,weight,b1_jump(2)
+
+      step1^D=kr(idim1,^D);
+      step2^D=kr(idim2,^D);
+      {do cell^DB=ixCmin^DB,ixCmax^DB\}
+        ! Four cell centers around this native edge; both arithmetic means
+        ! contain the same factor 1/4, which cancels in their ratio.
+        twice_p=two*(wp(cell^D,p_)+wp(cell^D+step1^D,p_) &
+          +wp(cell^D+step2^D,p_)+wp(cell^D+step1^D+step2^D,p_))
+        b_sq=btotal_sq(cell^D)+btotal_sq(cell^D+step1^D) &
+          +btotal_sq(cell^D+step2^D)+btotal_sq(cell^D+step1^D+step2^D)
+        weight=uct_b1_beta_weight(twice_p,b_sq)
+        if(weight==zero) cycle
+
+        b1_jump=[btilR(cell^D,idim2)-btilL(cell^D,idim2),btilR(cell^D,idim1)-btilL(cell^D,idim1)]
+        if(weight==one) then
+          bjump(cell^D,:)=b1_jump
+        else
+          bjump(cell^D,:)=weight*b1_jump+(one-weight)*bjump(cell^D,:)
+        end if
+      {end do\}
+    end subroutine blend_uct_jumps
+
+    subroutine reconstruct_b1_edge(dir,component)
+      integer, intent(in) :: dir,component
+      integer :: left^L,right^L,far^L
+      double precision :: xweight(ixC^S)
+      left^L=ixC^L-kr(dir,^D);
+      right^L=ixC^L+kr(dir,^D);
+      far^L=ixC^L+2*kr(dir,^D);
+      xweight=s%x(right^S,dir)-s%x(left^S,dir)
+      xweight=half*s%dx(ixC^S,dir)/xweight
+      btilL(ixC^S,component)=sCT%ws(ixC^S,component)+xweight* &
+        (sCT%ws(right^S,component)-sCT%ws(left^S,component))
+      xweight=s%x(far^S,dir)-s%x(ixC^S,dir)
+      xweight=half*s%dx(right^S,dir)/xweight
+      btilR(ixC^S,component)=sCT%ws(right^S,component)-xweight* &
+        (sCT%ws(far^S,component)-sCT%ws(ixC^S,component))
+    end subroutine reconstruct_b1_edge
   end subroutine mhd_get_ct_edges_hll
+
+  pure double precision function uct_b1_beta_weight(twice_p,b_sq) result(weight)
+    double precision, intent(in) :: twice_p,b_sq
+    double precision, parameter :: beta_low=0.005d0,beta_high=0.02d0
+    double precision :: t
+
+    weight=0.d0
+    if(b_sq<=0.d0) return
+
+    if(twice_p<=beta_low*b_sq) then
+      weight=1.d0
+    else if(twice_p<beta_high*b_sq) then
+      t=log((twice_p/b_sq)/beta_low)/log(beta_high/beta_low)
+      weight=(1.d0-t)**2*(1.d0+2.d0*t)
+    end if
+  end function uct_b1_beta_weight
 
   ! Both inputs are reconstructed on the same stencil. The staggered field
   ! section retains its strides because its parent includes extra face planes.
@@ -9078,12 +9474,14 @@ contains
     double precision :: oldb(ixO^S,ndir),delta
     integer :: ix^D
     ! Internal energy is independent of the magnetic field in active and ghost cells.
-    if(mhd_internal_e.and..not.B0field.and..not.mhd_semirelativistic) then
+    if(mhd_internal_e.and..not.mhd_semirelativistic) then
       call mhd_face_to_center(ixO^L,s)
       return
     end if
-    if(B0field.or.mhd_semirelativistic.or..not.total_energy) &
-      call mpistop('CT energy sync requires unsplit classical total-energy MHD')
+    if(mhd_semirelativistic.or..not.total_energy.or. &
+       (B0field.and..not.yinyang_enabled.and..not.mhd_b1_split)) &
+      call mpistop('CT energy sync requires a supported classical MHD energy formulation')
+    ! The evolved total energy contains |B1|^2/2 in potential-split CT.
     if(keep_pressure) oldb(ixO^S,:)=s%w(ixO^S,mag(:))
     call mhd_face_to_center(ixO^L,s)
     if(keep_pressure) then

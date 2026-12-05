@@ -1101,6 +1101,9 @@ contains
             do j=jlo,ixGhi2
               do i=first,last,stride
                 s(g)%ws(i,j,k,c)=s(g)%ws(anchor,j,k,c)
+                ! Hold the total transverse field through the physical radial halos.
+                if(B0field) s(g)%ws(i,j,k,c)=s(g)%ws(i,j,k,c) &
+                  +yy_background_tangent(s(g),anchor,j,k,c)-yy_background_tangent(s(g),i,j,k,c)
               end do
             end do
           end do
@@ -1128,6 +1131,25 @@ contains
     {^IFONED call mpistop('CT radial fill requires 3D') }
     {^IFTWOD call mpistop('CT radial fill requires 3D') }
   end subroutine
+
+  {^IFTHREED
+  double precision function yy_background_tangent(s,i,j,k,c) result(field)
+    type(state),intent(in) :: s
+    integer,intent(in) :: i,j,k,c
+    integer :: jc,kc
+
+    if(j>=ixGlo2.and.k>=ixGlo3) then
+      field=s%B0(i,j,k,c,c)
+    else
+      ! The lowest transverse face is outside the rectangular B0 array.
+      ! Its native flux follows from the matching center and upper face.
+      jc=max(j,ixGlo2)
+      kc=max(k,ixGlo3)
+      field=(two*s%surface(i,jc,kc,c)*s%B0(i,jc,kc,c,0) &
+        -s%surfaceC(i,jc,kc,c)*s%B0(i,jc,kc,c,c))/s%surfaceC(i,j,k,c)
+    end if
+  end function yy_background_tangent
+  }
 
   ! Caller supplies mhd_ct_sync_center. Every ghost cell is visited exactly once:
   ! x slabs, y slabs at active x, z slabs at active x/y. Angular slabs run first.
@@ -1360,7 +1382,7 @@ contains
     if(.not.yinyang_enabled) return
     {^IFTHREED
     expected=[2,yy_patch,yy_world_size,domain_nx1,domain_nx2,domain_nx3, &
-      merge(1,0,stagger_grid),merge(1,0,B0field)]
+      merge(1,0,stagger_grid),merge(1,0,B0field.and..not.b1_split_zero_potential)]
     call MPI_ALLREDUCE(it,imin,1,MPI_INTEGER,MPI_MIN,MPI_COMM_WORLD,ierrmpi)
     call MPI_ALLREDUCE(it,imax,1,MPI_INTEGER,MPI_MAX,MPI_COMM_WORLD,ierrmpi)
     call MPI_ALLREDUCE(global_time,tmin,1,MPI_DOUBLE_PRECISION,MPI_MIN,MPI_COMM_WORLD,ierrmpi)
@@ -1535,12 +1557,10 @@ contains
   end subroutine
 
   subroutine yy_validate()
-    use mod_usr_methods, only: usr_special_bc,usr_set_electric_field
+    use mod_usr_methods, only: usr_special_bc,usr_set_electric_field,usr_set_ct_potential_B0,usr_set_J0
     integer :: iw
-    if(yy_ct_face_moments.and..not.yy_ct_experimental)call mpistop('face moments require experimental YY CT')
-    if(yy_ct_covariant_seam_emf.and.(.not.yinyang_enabled.or..not.stagger_grid.or.refine_max_level/=1)) &
-      call mpistop('covariant seam EMF requires fixed-grid experimental YY CT')
-    if(yy_ct_experimental.and..not.yinyang_enabled) call mpistop('YY CT requires yinyang coordinates')
+    if(yy_ct_covariant_seam_emf.and.refine_max_level/=1) &
+      call mpistop('covariant seam EMF requires fixed-grid Yin-Yang CT')
     if(.not.yinyang_enabled) return
     {^IFTHREED
     if(yy_ct_experimental) then
@@ -1560,8 +1580,6 @@ contains
       end do
       if(special_inner_ct.and.(.not.associated(usr_special_bc).or..not.associated(usr_set_electric_field))) &
         call mpistop('YY CT special inner boundary requires fluid and electric field callbacks')
-    else if(stagger_grid) then
-      call mpistop('Yin-Yang CT requires explicit yy_ct_experimental=T')
     end if
     if(lb_automatic.or.local_timestep) &
       call mpistop('Yin-Yang requires global time steps and no cost-weighted balancing')
@@ -1577,8 +1595,14 @@ contains
       if(level_io>0.or.level_io_min/=1.or.level_io_max/=nlevelshi) &
         call mpistop('Yin-Yang AMR does not support forced output refinement levels')
     end if
-    if(B0field.or.use_particles.or.use_multigrid) &
-      call mpistop('yinyang v1: B0, particles and multigrid are unsupported')
+    if(use_particles.or.use_multigrid) call mpistop('yinyang v1: particles and multigrid are unsupported')
+    if(B0field) then
+      if((.not.yy_ct_experimental.and..not.mhd_b1_split).or.refine_max_level/=1) &
+        call mpistop('Potential background requires fixed-grid Yin-Yang CT')
+      if(yy_ct_experimental.and..not.b1_split_zero_potential.and. &
+         (.not.associated(usr_set_ct_potential_B0).or..not.associated(usr_set_J0))) &
+        call mpistop('Potential background requires face-integrated B0 and analytic J0 callbacks')
+    end if
     if(any(periodB).or.any(aperiodB)) call mpistop('yinyang has no periodic boundary')
     if(xprobmin1<=0.d0.or.xprobmin2<=0.d0.or.xprobmax2>=dpi) &
       call mpistop('yinyang requires a positive-radius shell excluding polar axes')

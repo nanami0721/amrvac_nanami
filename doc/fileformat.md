@@ -63,6 +63,28 @@ integer :: n_ghost_hi(ndim) ! number of ghost cells on upper boundaries
 double precision :: w(block_shape, nw)
 ```
 
+With constrained transport, the native face array follows the cell array.
+Its lower bound extends one index below the cell bounds in every direction,
+and its last dimension has one component per spatial direction.
+
+## B1 magnetic splitting
+
+Native snapshots written with `mhd_b1_split` set the
+`b1_split` header parameter to 1. The magnetic columns of `w` and
+the native CT array hold the evolved increment B1. In each block a
+Fortran-order double-precision array of B01 cell values follows the regular
+data. Its shape is `(block_nx(:) + 2*b1_split_nghost, ndir)`. With CT, a second
+B01 array follows with shape `(block_nx(:) + 2*b1_split_nghost + 1, ndim)`.
+Both B01 arrays include the full ghost region. The tree offsets locate each
+block independently of these extra values.
+
+Restart with the same B00 user background, ghost width, CT or GLM setting
+and energy equation. The header records `b1_split_total_e` as 1 for E1 and 0
+for internal energy. For an existing statically split snapshot, the
+reader starts with B01 equal to zero. The restored total field is
+B00 + B01 + B1. The reader also recognizes the original experimental
+header tags.
+
 # Version history
 
 ## Version 1

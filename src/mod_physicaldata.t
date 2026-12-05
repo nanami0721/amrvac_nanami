@@ -16,8 +16,11 @@ module mod_physicaldata
      !> debug scratch: arbitrary intermediate fields captured via debug_store,
      !> flushed to a standalone .dat by save_wdebug (see mod_input_output)
      double precision, dimension(:^D&,:), allocatable :: wdebug
-     !> Time-independent magnetic field at cell center and cell interface
+     !> Background at the center and each face. B1 splitting stores B00+B01 here.
      double precision, dimension(:^D&,:,:), pointer :: B0=>Null()
+     !> Static part of B0, frozen cell field, and frozen native CT face field.
+     double precision, dimension(:^D&,:,:), pointer :: B00=>Null()
+     double precision, dimension(:^D&,:), pointer :: B01=>Null(), B01s=>Null()
      !> Time-independent electric current density at cell center
      double precision, dimension(:^D&,:), pointer :: J0=>Null()
      !> Time-independent equi vars (B0 is not into this array)

@@ -76,6 +76,7 @@ module mod_usr_methods
   procedure(flag_grid), pointer       :: usr_flag_grid        => null()
 
   ! Set time-independent magnetic field for B0 splitting
+  procedure(set_ct_potential_B0), pointer :: usr_set_ct_potential_B0 => null()
   procedure(set_B0), pointer          :: usr_set_B0           => null()
   ! Set time-independent variables for equilibrium splitting, except for B0
   procedure(set_equi_vars), pointer   :: usr_set_equi_vars           => null()
@@ -433,6 +434,20 @@ module mod_usr_methods
       double precision, intent(in)    :: x(ixI^S,1:ndim)
       double precision, intent(inout) :: wB0(ixI^S,1:ndir)
     end subroutine set_B0
+
+    !> Fill the static, common potential field in each Yin-Yang patch basis (code units).
+    !> For all cell indices, including ghosts, B0(:,:,:,:,0) holds the three cell-center
+    !> components. Use (lower + upper normal flux)/(2*surface) for each component.
+    !> B0(i,j,k,:,d) holds all three components at the upper d face of cell (i,j,k).
+    !> Its normal component must be the face-integrated flux divided by surfaceC.
+    !> An optional usr_set_B0 supplies analytic tangential face values where the
+    !> active reconstruction uses them. This callback supplies the entire center and
+    !> normal fields and any tangential components missing from the analytic setup.
+    !> Use the same stationary potential on both patches. Supply J0=0 via usr_set_J0.
+    subroutine set_ct_potential_B0(s)
+      use mod_global_parameters, only: state
+      type(state), target, intent(inout) :: s
+    end subroutine set_ct_potential_B0
 
     !> Here one can add a time-independent background current density
     subroutine set_J0(ixI^L,ixO^L,x,wJ0)

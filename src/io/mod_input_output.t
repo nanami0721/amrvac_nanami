@@ -26,6 +26,7 @@ module mod_input_output
 
   !> whether staggered field is in dat
   logical, private :: stagger_mark_dat=.false.
+  logical, private :: b1_split_in_dat=.false.
 
   ! Formats used in output
   character(len=*), parameter :: fmt_r  = 'es16.8' ! Default precision
@@ -648,12 +649,21 @@ contains
 
     ! A later par file can change the mesh level. Resolve the fixed-grid CT
     ! default first, then apply explicit method overrides in file order.
+    if(yinyang_enabled.and.stagger_grid) time_stepper='threestep'
     yy_ct_covariant_seam_emf = yinyang_enabled.and.stagger_grid.and.refine_max_level==1
+    if(yy_ct_covariant_seam_emf) flux_scheme='hll'
     do i = 1,size(par_files)
        open(unitpar, file=trim(par_files(i)), status='old')
        read(unitpar, methodlist, end=109)
 109    close(unitpar)
     end do
+
+    ! Accept the legacy Yin-Yang CT switch in old parameter files. The
+    ! geometry and induction method now select the matching integration path.
+    yy_ct_experimental = yinyang_enabled.and.stagger_grid
+    ct_stage_split = stagger_grid.and.(ct_stage_split.or.yy_ct_experimental)
+    yy_ct_face_moments = yy_ct_experimental.and.yy_ct_face_moments
+    yy_ct_covariant_seam_emf = yy_ct_experimental.and.yy_ct_covariant_seam_emf
 
     base_filename = basename_full
     if(yinyang_enabled) then
@@ -1937,7 +1947,9 @@ contains
     integer, intent(in)                       :: fh           !< File handle
     integer(kind=MPI_OFFSET_KIND), intent(in) :: offset_tree  !< Offset of tree info
     integer(kind=MPI_OFFSET_KIND), intent(in) :: offset_block !< Offset of block data
+    b1_split_native_header=mhd_b1_split
     call snapshot_write_header1(fh, offset_tree, offset_block, cons_wnames, nw)
+    b1_split_native_header=.false.
   end subroutine snapshot_write_header
 
   !> Read header for a snapshot
@@ -1947,7 +1959,7 @@ contains
   subroutine snapshot_read_header(fh, offset_tree, offset_block)
     use mod_forest
     use mod_global_parameters
-    use mod_physics, only: physics_type
+    use mod_physics, only: physics_type, phys_total_energy
     integer, intent(in)                   :: fh           !< File handle
     integer(MPI_OFFSET_KIND), intent(out) :: offset_tree  !< Offset of tree info
     integer(MPI_OFFSET_KIND), intent(out) :: offset_block !< Offset of block data
@@ -1961,6 +1973,8 @@ contains
     logical                               :: periodic(ndim)
     character(len=name_len), allocatable  :: var_names(:), param_names(:)
     character(len=name_len)               :: phys_name, geom_name
+
+    b1_split_in_dat=.false.
 
     ! Version number
     call MPI_FILE_READ(fh, version, 1, MPI_INTEGER, st, er)
@@ -2103,6 +2117,17 @@ contains
       allocate(param_names(n_par))
       call MPI_FILE_READ(fh, params, n_par, MPI_DOUBLE_PRECISION, st, er)
       call MPI_FILE_READ(fh, param_names, name_len * n_par, MPI_CHARACTER, st, er)
+      ! Recognize the tags written by early experimental checkpoints.
+      where(param_names=='wang2025_split') param_names='b1_split'
+      where(param_names=='wang_nghost') param_names='b1_split_nghost'
+      where(param_names=='wang_total_e') param_names='b1_split_total_e'
+      b1_split_in_dat=any(param_names=='b1_split'.and.params==1.d0)
+      if(b1_split_in_dat) then
+        if(.not.any(param_names=='b1_split_nghost'.and.params==dble(nghostcells))) &
+          call mpistop('B1 restart requires matching ghost-cell width')
+        if(.not.any(param_names=='b1_split_total_e'.and.params==merge(1.d0,0.d0,phys_total_energy))) &
+          call mpistop('B1 restart requires matching energy formulation')
+      end if
 
       ! Read snapshotnext etc. for restarting
       call MPI_FILE_READ(fh, tmp_int, 1, MPI_INTEGER, st, er)
@@ -2168,6 +2193,7 @@ contains
     if(stagger_grid) then
       n_values = n_values + count_ix(ixGs^LL) * nws
     end if
+    if(mhd_b1_split) n_values=n_values+b1_split_checkpoint_size()
     allocate(w_buffer(n_values))
 
     ! Allocate arrays with information about grid blocks
@@ -2242,6 +2268,10 @@ contains
         n_values=n_values+n_values_stagger
       else
         w_buffer(1:n_values) = pack(ps(igrid)%w(ixO^S, 1:nw), .true.)
+      end if
+      if(mhd_b1_split) then
+        call pack_frozen_field(ps(igrid),w_buffer(n_values+1:n_values+b1_split_checkpoint_size()))
+        n_values=n_values+b1_split_checkpoint_size()
       end if
       ix_buffer(1) = n_values
       ix_buffer(2:) = n_ghost
@@ -2449,7 +2479,8 @@ contains
     double precision, allocatable :: w_buffer(:)
     double precision, dimension(:^D&,:), allocatable :: w
     integer                       :: ix_buffer(2*ndim+1), n_values, n_values_stagger
-    integer                       :: ixO^L, ixOs^L
+    integer                       :: ixO^L, ixOs^L, n_values_fluid, n_split_values, n_read
+    integer                       :: split_ranks
     integer                       :: file_handle, amode, igrid, Morton_no, iread
     integer                       :: istatus(MPI_STATUS_SIZE)
     integer                       :: iorecvstatus(MPI_STATUS_SIZE)
@@ -2505,12 +2536,24 @@ contains
     call MPI_BCAST(collapsenext,1,MPI_INTEGER,0,icomm,ierrmpi)
     call MPI_BCAST(stagger_mark_dat,1,MPI_LOGICAL,0,icomm,ierrmpi)
 
+    call MPI_BCAST(b1_split_in_dat,1,MPI_LOGICAL,0,icomm,ierrmpi)
+    if(yinyang_enabled) then
+      call MPI_ALLREDUCE(merge(1,0,b1_split_in_dat),split_ranks,1,MPI_INTEGER,MPI_SUM,MPI_COMM_WORLD,ierrmpi)
+      if(split_ranks/=0.and.split_ranks/=yy_world_size) call mpistop('Paired B1 checkpoint layouts disagree')
+    end if
+    if(b1_split_in_dat.and..not.mhd_b1_split) &
+      call mpistop('Enable mhd_b1_split to restore the frozen magnetic field')
+    if(b1_split_in_dat.and.(nw_found/=nw.or.(stagger_mark_dat.neqv.stagger_grid))) &
+      call mpistop('B1 restart requires the same CT/GLM and fluid variable layout')
+    n_split_values=0
+    if(b1_split_in_dat) n_split_values=b1_split_checkpoint_size()
+
     ! Allocate send/receive buffer
     n_values = count_ix(ixG^LL) * nw_found
     if(stagger_mark_dat) then
       n_values = n_values + count_ix(ixGs^LL) * nws
     end if
-    allocate(w_buffer(n_values))
+    allocate(w_buffer(n_values+n_split_values))
     allocate(w(ixG^T,1:nw_found))
 
     nleafs_active = nleafs
@@ -2550,12 +2593,20 @@ contains
             n_values = n_values + count_ix(ixOs^L) * nws
           end if
 
+          n_values_fluid=n_values
+          n_values=n_values+n_split_values
           call MPI_FILE_READ(file_handle, w_buffer, n_values, &
                MPI_DOUBLE_PRECISION, istatus, ierrmpi)
+          if(b1_split_in_dat) then
+            call MPI_GET_COUNT(istatus,MPI_DOUBLE_PRECISION,n_read,ierrmpi)
+            if(n_read/=n_values) call mpistop('Truncated B1 frozen magnetic field')
+          end if
 
           if (mype == ipe) then ! Root task
             igrid=sfc_to_igrid(Morton_no)
             block=>ps(igrid)
+            if(b1_split_in_dat) call unpack_frozen_field(block,w_buffer(n_values_fluid+1:n_values))
+            n_values=n_values_fluid
             if(stagger_mark_dat) then
               w(ixO^S, 1:nw_found) = reshape(w_buffer(1:n_values_stagger), &
                    shape(w(ixO^S, 1:nw_found)))
@@ -2608,6 +2659,8 @@ contains
         call MPI_RECV(w_buffer, n_values, MPI_DOUBLE_PRECISION,&
              0, itag, icomm, iorecvstatus, ierrmpi)
 
+        if(b1_split_in_dat) call unpack_frozen_field(block,w_buffer(n_values-n_split_values+1:n_values))
+        n_values=n_values-n_split_values
         if(stagger_mark_dat) then
           n_values_stagger = count_ix(ixO^L) * nw_found
           {ixOsmin^D = ixOmin^D - 1\}
@@ -2642,6 +2695,40 @@ contains
     call MPI_BARRIER(icomm,ierrmpi)
 
   end subroutine read_snapshot
+
+  ! The standard v5 per-block cell and face arrays carry the evolved B1.
+  ! Append the entire frozen stencil so restarts retain native seam and
+  ! radial halo fields, including the lower CT faces.
+  integer function b1_split_checkpoint_size() result(n)
+    use mod_global_parameters
+    use mod_input_output_helper, only: count_ix
+    n=count_ix(ixG^LL)*ndir
+    if(stagger_grid) n=n+count_ix(ixGs^LL)*nws
+  end function b1_split_checkpoint_size
+
+  subroutine pack_frozen_field(s,buffer)
+    use mod_global_parameters
+    type(state), intent(in) :: s
+    double precision, intent(out) :: buffer(:)
+    integer :: nc
+
+    nc=size(s%B01)
+    buffer(1:nc)=pack(s%B01,.true.)
+    if(stagger_grid) buffer(nc+1:)=pack(s%B01s,.true.)
+  end subroutine pack_frozen_field
+
+  subroutine unpack_frozen_field(s,buffer)
+    use mod_global_parameters
+    use mod_b0, only: rebuild_split_background
+    type(state), intent(inout) :: s
+    double precision, intent(in) :: buffer(:)
+    integer :: nc
+
+    nc=size(s%B01)
+    s%B01=reshape(buffer(1:nc),shape(s%B01))
+    if(stagger_grid) s%B01s=reshape(buffer(nc+1:),shape(s%B01s))
+    call rebuild_split_background(s)
+  end subroutine unpack_frozen_field
 
   subroutine read_snapshot_old()
     use mod_forest

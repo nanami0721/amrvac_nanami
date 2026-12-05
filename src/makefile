@@ -98,6 +98,7 @@ mod_ard_phys.o: mod_particles.mod
 mod_ard_phys.o: mod_physics.mod
 mod_ard_phys.o: mod_usr_methods.mod
 mod_ard_phys.o: mod_variables.mod
+mod_b0.o: mod_comm_lib.mod
 mod_b0.o: mod_geometry.mod
 mod_b0.o: mod_global_parameters.mod
 mod_b0.o: mod_usr_methods.mod
@@ -467,6 +468,7 @@ mod_initialize_amr.o: mod_global_parameters.mod
 mod_initialize_amr.o: mod_multigrid_coupling.mod
 mod_initialize_amr.o: mod_physics.mod
 mod_initialize_amr.o: mod_usr_methods.mod
+mod_input_output.o: mod_b0.mod
 mod_input_output.o: mod_amr_solution_node.mod
 mod_input_output.o: mod_basic_types.mod
 mod_input_output.o: mod_collapse.mod
@@ -578,6 +580,7 @@ mod_mhd_hllc.o: mod_functions_bfield.mod
 mod_mhd_hllc.o: mod_global_parameters.mod
 mod_mhd_hllc.o: mod_mhd_phys.mod
 mod_mhd_hllc.o: mod_physics_hllc.mod
+mod_mhd_phys.o: mod_b0.mod
 mod_mhd_phys.o: mod_cak_force.mod
 mod_mhd_phys.o: mod_comm_lib.mod
 mod_mhd_phys.o: mod_constants.mod
@@ -608,6 +611,7 @@ mod_mhd_phys.o: mod_thermal_conduction.mod
 mod_mhd_phys.o: mod_thermal_emission.mod
 mod_mhd_phys.o: mod_usr_methods.mod
 mod_mhd_phys.o: mod_viscosity.mod
+mod_mhd_phys.o: mod_yinyang.mod
 mod_mhd_roe.o: mod_eos.mod
 mod_mhd_roe.o: mod_functions_bfield.mod
 mod_mhd_roe.o: mod_global_parameters.mod

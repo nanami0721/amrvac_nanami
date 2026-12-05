@@ -22,9 +22,10 @@ contains
     logical :: yy_sts, early_cutoff
     integer, parameter :: niter_print = 2000
   
-    ! TRAC and the limited GLM speed need fresh data with a prescribed timestep.
+    ! TRAC, STS and the GLM cleaning speed may need fresh data at a fixed dt.
     yy_sts=yinyang_enabled.and.is_sts_initialized()
-    if (dtpar<=zero.or.phys_trac.or.((yy_sts.or.phys_limit_glm_cmax).and.need_global_cmax)) then
+    if (dtpar<=zero.or.phys_trac.or. &
+        ((yy_sts.or.phys_limit_glm_cmax.or.mhd_b1_split).and.need_global_cmax)) then
       dtmin_mype  = bigdouble
       cmax_mype   = zero
       mesh_rate_mype = zero

@@ -20,6 +20,7 @@ contains
     double precision, intent(inout) :: divb(ixI^S)
     integer, intent(in), optional   :: nth_in
     integer                         :: ixC^L, idir, nth
+    double precision :: residual(ixI^S,ndir)
 
     if(present(nth_in)) then
       nth=nth_in
@@ -33,14 +34,19 @@ contains
         ixC^L=ixO^L-kr(idir,^D);
         divb(ixO^S)=divb(ixO^S)+block%ws(ixO^S,idir)*block%surfaceC(ixO^S,idir)-&
                                 block%ws(ixC^S,idir)*block%surfaceC(ixC^S,idir)
+        if(mhd_b1_split) divb(ixO^S)=divb(ixO^S) &
+          +block%B01s(ixO^S,idir)*block%surfaceC(ixO^S,idir) &
+          -block%B01s(ixC^S,idir)*block%surfaceC(ixC^S,idir)
       end do
       divb(ixO^S)=divb(ixO^S)/block%dvolume(ixO^S)
     else
+      residual=w(ixI^S,mag(1:ndir))
+      if(mhd_b1_split) residual=residual+block%B01(ixI^S,:)
       select case(typediv)
       case("central")
-        call divvector(w(ixI^S,mag(1:ndir)),ixI^L,ixO^L,divb,nth)
+        call divvector(residual,ixI^L,ixO^L,divb,nth)
       case("limited")
-        call divvectorS(w(ixI^S,mag(1:ndir)),ixI^L,ixO^L,divb)
+        call divvectorS(residual,ixI^L,ixO^L,divb)
       end select
     end if
   end subroutine get_divb

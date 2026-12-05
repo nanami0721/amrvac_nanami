@@ -1,24 +1,89 @@
 module mod_b0
   implicit none
   private
-  public :: set_B0_grid
+  public :: set_B0_grid, rebuild_split_background
 
 contains
+
+  ! Rebuild the common frozen face trace from the two adjacent cell samples,
+  ! with the native staggered field supplying the normal CT component.
+  subroutine rebuild_split_background(s)
+    use mod_global_parameters
+    type(state), intent(inout) :: s
+    integer :: idir, ixF^L, jxF^L
+
+    s%B0(:^D&,:,0)=s%B00(:^D&,:,0)+s%B01
+    do idir=1,ndim
+      ixFmin^D=ixGlo^D; ixFmax^D=ixGhi^D-kr(idir,^D);
+      jxF^L=ixF^L+kr(idir,^D);
+      s%B0(ixF^S,:,idir)=s%B00(ixF^S,:,idir)+half*(s%B01(ixF^S,:)+s%B01(jxF^S,:))
+      if(stagger_grid) s%B0(ixG^T,idir,idir)=s%B00(ixG^T,idir,idir)+s%B01s(ixG^T,idir)
+    end do
+  end subroutine rebuild_split_background
 
   subroutine set_B0_grid(igrid)
     use mod_global_parameters
     integer, intent(in) :: igrid
     integer :: ixCoG^L
-  
+
+    {^IFTHREED
+    if(yinyang_enabled.and.yy_ct_experimental) then
+      if(b1_split_zero_potential) then
+        ps(igrid)%B0=zero
+        ps(igrid)%J0=zero
+      else
+        call set_yy_potential_B0(igrid)
+      end if
+      return
+    end if
+    }
+
     ixCoGmin^D=1;
     ixCoGmax^D=(ixGhi^D-2*nghostcells)/2+2*nghostcells;
-  
+
     call set_B0_cell(ps(igrid)%B0(ixG^T,:,0),ps(igrid)%x,ixG^LL,ixG^LL)
     if(B0fieldAllocCoarse) call set_B0_cell(psc(igrid)%B0(ixCoG^S,:,0),psc(igrid)%x,ixCoG^L,ixCoG^L)
     call set_J0_cell(igrid,ps(igrid)%J0,ixG^LL,ixM^LL^LADD1)
     call set_B0_face(igrid,ps(igrid)%x,ixG^LL,ixM^LL)
   end subroutine set_B0_grid
-  
+
+  {^IFTHREED
+  subroutine set_yy_potential_B0(igrid)
+    use mod_global_parameters
+    use mod_comm_lib, only: mpistop
+    use mod_usr_methods, only: usr_set_B0,usr_set_ct_potential_B0
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+    integer, intent(in) :: igrid
+    integer :: i,j,k
+    double precision :: lo(3),hi(3),center_flux(3),flux_norm
+
+    associate(s=>ps(igrid))
+      s%B0=zero
+      ! Analytic setups may supply the tangential face components via the point callback.
+      if(associated(usr_set_B0)) call set_B0_face(igrid,s%x,ixG^LL,ixM^LL)
+      call usr_set_ct_potential_B0(s)
+      call set_J0_cell(igrid,s%J0,ixG^LL,ixM^LL^LADD1)
+      if(any(s%J0(ixM^T,:)/=zero).or..not.all(ieee_is_finite(s%B0))) &
+        call mpistop('Yin-Yang potential B0 requires finite fields and analytic J0=0')
+      do k=ixMlo3,ixMhi3
+        do j=ixMlo2,ixMhi2
+          do i=ixMlo1,ixMhi1
+            hi=[s%B0(i,j,k,1,1)*s%surfaceC(i,j,k,1),s%B0(i,j,k,2,2)*s%surfaceC(i,j,k,2), &
+                s%B0(i,j,k,3,3)*s%surfaceC(i,j,k,3)]
+            lo=[s%B0(i-1,j,k,1,1)*s%surfaceC(i-1,j,k,1),s%B0(i,j-1,k,2,2)*s%surfaceC(i,j-1,k,2), &
+                s%B0(i,j,k-1,3,3)*s%surfaceC(i,j,k-1,3)]
+            flux_norm=sum(abs(lo))+sum(abs(hi))
+            if(abs(sum(hi-lo))>1.d-11*flux_norm) call mpistop('B0 native face fluxes do not close')
+            center_flux=two*s%surface(i,j,k,:)*s%B0(i,j,k,:,0)
+            if(any(abs(center_flux-(lo+hi))>1.d-11*(abs(lo)+abs(hi)))) &
+              call mpistop('Yin-Yang B0 center is inconsistent with the native face fluxes')
+          end do
+        end do
+      end do
+    end associate
+  end subroutine set_yy_potential_B0
+  }
+
   subroutine set_B0_cell(wB0,x,ixI^L,ix^L)
     use mod_usr_methods, only: usr_set_B0
     use mod_global_parameters

@@ -1,12 +1,9 @@
 # Experimental Yin–Yang CT: static magnetic-field evolution
 
 This is an actual fixed-grid MHD time-evolution test, not a probe-face exchange.
-It explicitly enables `yy_ct_experimental=T` and `ct_stage_split=T` in methodlist,
-with classical total-energy UCT-HLL, unsplit SSPRK3 and continuous radial boundaries.
-The flag defaults to false. Non-CT physics, missing staging, incompatible CT
-methods, background splitting, AMR, load balancing and internal boundaries are
-not admitted by this experimental path. Other solar boundary models are not
-implemented by this switch.
+It exercises automatic staging on a fixed Yin–Yang mesh with classical
+total-energy UCT-HLL, unsplit SSPRK3 and continuous radial boundaries.
+The ordinary spherical control selects staged CT explicitly.
 
 ## Integration order
 
@@ -18,8 +15,7 @@ implemented by this switch.
   radial boundary callback is replaced by the tested continuous radial policy:
   populate radial cell donors, interpolate angular cell states, complete ordered
   angular faces, close radial ghost faces, then synchronize center B/energy.
-- The existing EoS refresh after getbc remains in place. No modifications to
-  normal GLM or spherical CT behavior are made when the flag is disabled.
+- The existing EoS refresh after getbc completes the stage.
 
 Plans are cached by mesh epoch, built from the actual block directory, and rebuilt
 if the epoch changes. Active total energy is preserved; ghost thermal energy is
@@ -73,6 +69,12 @@ Successful debug/optimized stderr must be empty. A successful short static run
 does not establish long-time stability, magnetic transport, low-beta accuracy,
 restart consistency or realistic solar boundary behavior.
 
+The three-step fixed-grid HLL regression (iprob=3) uses the same field
+at pressure 0.01. With no potential callbacks the split starts with B00=0
+and refreshes B01 at initialization. Both native patch snapshots must
+match between default and explicitly enabled B1 splitting and beta
+weighting. An explicit B1 opt-out must retain the full-field layout.
+
 ## Reproduction and memory
 
 ```
@@ -89,5 +91,5 @@ ghosts), with 25% margin and a 950 MiB predictive ceiling. For the four-rank
 fine case, the estimate uses the measured two-rank fine allocation plus twice
 the observed coarse-grid rank overhead, again with 25% margin. Guards are sampled,
 not hard OS quotas. Debug libraries are checked in all six dimension/component
-configurations. Explicit negative cases verify that CT does not run without its
-opt-in switch, staging, or compatible edge/curl procedures.
+configurations. A negative case verifies that the Yin–Yang configuration
+rejects an explicitly selected incompatible edge solver.

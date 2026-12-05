@@ -18,7 +18,7 @@ contains
     use mod_usr_methods, only: usr_aux_output
     use mod_global_parameters
     use mod_limiter
-    use mod_physics, only: phys_energy, physics_type, phys_to_primitive
+    use mod_physics, only: phys_energy, phys_total_energy, physics_type, phys_to_primitive
     use mod_comm_lib, only: mpistop
 
     integer, intent(in) :: qunit, igrid
@@ -97,7 +97,7 @@ contains
 
     if(B0field .and. allocated(iw_mag)) then
     ! B0+B1 split handled here
-      if(.not.saveprim.and.phys_energy) then
+      if(.not.saveprim.and.phys_energy.and.(.not.mhd_b1_split.or.phys_total_energy)) then
         w(ixG^T,iw_e)=w(ixG^T,iw_e)+0.5d0*sum(ps(igrid)%B0(ixG^T,:,0)**2,dim=ndim+1) &
               + sum(w(ixG^T,iw_mag(:))*ps(igrid)%B0(ixG^T,:,0),dim=ndim+1)
       end if

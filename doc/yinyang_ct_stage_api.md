@@ -1,15 +1,15 @@
 # Experimental staged CT API
 
 This is the RK-stage foundation for overset electric-field exchange. Yin–Yang
-now has a separate, explicit `yy_ct_experimental` integration path described below.
-The default remains disabled; background-field splitting remains unsupported.
+selects the integration path below when using CT.
 
 ## Configuration and lifetime
 
-`ct_stage_split=.true.` in `&methodlist` selects a two-pass update. The default is
-false, preserving the original block-at-a-time route. The experimental route
+`ct_stage_split=.true.` in `&methodlist` selects a two-pass update.
+Yin–Yang CT enables it automatically. It remains opt-in for other CT meshes
+and is disabled with GLM. The staged route
 requires 3D, global unsplit SSPRK3 stepping, TVDLF or HLL fluxes and UCT-HLL.
-The standalone staged route uses a fixed level-one mesh. The explicit
+The standalone staged route uses a fixed level-one mesh. The
 Yin–Yang CT route also accepts native AMR. Cost-weighted balancing and local
 timesteps are outside this configuration.
 
@@ -87,7 +87,7 @@ On 2026-11-18 both suites passed 19 runs and 13 binary comparisons each; all six
 full debug dimension libraries compiled. Three-rank staged CT restart was binary
 identical to uninterrupted evolution. Existing Yin–Yang GLM matched its retained
 baseline at 2/4 ranks. See the progress document and external `final-audit.json`
-for divergence and memory measurements. Actual Yin–Yang CT remains disabled by default.
+for divergence and memory measurements.
 
 ## Explicit Yin–Yang transfer components (2026-11-18)
 
@@ -97,7 +97,7 @@ callback and packs all donors before overwriting receiver edges. It does not
 register itself. `yy_ct_close_ghosts` provides angular ghost constraints after
 magnetic ghost faces have been populated. See
 `tests/yinyang/ct_coupling/README.md` and the progress document for tested contracts
-and the subsequent full-MHD integration described below. CT is disabled by default.
+and the subsequent full-MHD integration described below.
 
 ## Magnetic face population (2026-11-18)
 
@@ -158,17 +158,14 @@ LTE/radiation-specific auxiliary-cache validation is not covered by this suite.
 
 ## Actual experimental Yin–Yang CT integration
 
-The explicit opt-in configuration is:
+Select CT on a Yin–Yang mesh. The defaults select UCT-HLL and unsplit
+SSPRK3 for this combination. Fixed grids also default to HLL fluid fluxes,
+B1 splitting and beta-weighted dissipation. See the
+[magnetic-field setup](yinyang_v1.md#b1-splitting-with-ct-or-glm).
 
 ```fortran
-&methodlist
- ct_stage_split=T
- yy_ct_experimental=T
- time_stepper='threestep'
-/
 &mhd_list
  typedivbfix='ct'
- type_ct='uct_hll'
  boundary_divbfix=6*.false.
 /
 ```
@@ -280,7 +277,7 @@ tests and `ct_transport/run_representation.py` for paired evolved tests.
 ## Experimental face-average solenoidal reconstruction (2026-11-19)
 
 `yy_ct_face_moments=T` in `&methodlist` opts into the new face reconstruction.
-It requires `yy_ct_experimental=T`; the default is **false** because the tested
+It applies to Yin–Yang CT. The default is **false** because the tested
 nonlinear transport cases did not improve. The explicit component API is
 `yy_prepare_ct_ghosts(plan,s,face_moments=.true.)`, independently selectable in
 analytic tests. Omitting the optional argument preserves the legacy point-based

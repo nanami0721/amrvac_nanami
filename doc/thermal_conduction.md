@@ -153,9 +153,7 @@ radii and is converted using the simulation length unit in cgs or SI.
 
 Set the HLL scheme on every active AMR level and use a global timestep. Both
 GLM and constrained transport (`typedivbfix='ct'`) support the heat flux.
-On a Yin–Yang CT grid, set `yy_ct_experimental=T`, `ct_stage_split=T`,
-`dimsplit=F`, `time_stepper='threestep'`, and `time_integrator='ssprk3'`
-in `&methodlist`, and set `type_ct='uct_hll'` in `&mhd_list`.
+On a Yin–Yang CT grid, the defaults select unsplit SSPRK3 and UCT-HLL.
 CT takes the normal magnetic field for each face from the staggered state
 and uses it to evaluate the heat flux and HLL bounds on both sides of the face.
 Optically thin radiative cooling and LTRAC (`mhd_trac_type=2`) can be enabled.
