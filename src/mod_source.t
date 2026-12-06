@@ -134,9 +134,9 @@ contains
 
   !> Add source within ixO for iws: w=w+qdt*S[wCT]
   subroutine addsource2(qdt,dtfactor,ixI^L,ixO^L,iw^LIM,qtC,wCT,wCTprim,qt,&
-       w,x,qsourcesplit,src_active)
+       w,x,qsourcesplit,src_active,face_divb)
     use mod_global_parameters
-    use mod_physics, only: phys_add_source
+    use mod_physics, only: phys_add_source, phys_add_source_face_divb
     use mod_usr_methods, only: usr_source, usr_source_after
     ! differences with VAC is in iw^LIM and in declaration of ranges for wCT,w
 
@@ -146,6 +146,7 @@ contains
     double precision, intent(inout)  :: w(ixI^S,1:nw)
     logical, intent(in)              :: qsourcesplit
     logical, intent(inout), optional :: src_active
+    double precision, intent(in), optional :: face_divb(ixO^S)
 
     logical                          :: tmp_active
 
@@ -159,7 +160,11 @@ contains
 
     ! physics defined sources, typically explicitly added,
     ! along with geometrical source additions
-    call phys_add_source(qdt,dtfactor,ixI^L,ixO^L,wCT,wCTprim,w,x,qsourcesplit,tmp_active)
+    if(present(face_divb)) then
+      call phys_add_source_face_divb(qdt,dtfactor,ixI^L,ixO^L,wCT,wCTprim,w,x,qsourcesplit,tmp_active,face_divb)
+    else
+      call phys_add_source(qdt,dtfactor,ixI^L,ixO^L,wCT,wCTprim,w,x,qsourcesplit,tmp_active)
+    end if
 
     ! user post-physics source (runs after gravity etc.)
     if ((qsourcesplit .eqv. source_split_usr) .and. associated(usr_source_after)) then

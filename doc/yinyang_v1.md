@@ -171,6 +171,21 @@ physical field. A paired native restart saves B01 and B1 and regenerates
 B00 from the same user background. See the
 [checkpoint format](fileformat.md#b1-magnetic-splitting).
 
+## GLM momentum source
+
+Unsplit, total-field Yin–Yang MHD with `typedivbfix='glm'` and extended GLM
+uses the normal field from the face Riemann solve in the momentum source
+`-B div(B)`. Each finite-volume stage sums the outward magnetic flux over
+the cell faces and divides by the cell volume. This applies on each active
+mesh level. The startup log reports the effective setting. Existing user
+modules and parameter files select it automatically. To reproduce the
+cell-centered source, set `mhd_glm_face_divb=.false.` in `&mhd_list`.
+
+Steps without a face Riemann solve (including a Hancock predictor) use
+the cell-centered source. Directional splitting, separately advanced GLM
+sources and background-field splitting also use the cell-centered source.
+The option applies specifically to Yin–Yang extended GLM.
+
 ## GLM MHD AMR
 
 Set `refine_max_level>1` to enable adaptive Yin–Yang GLM MHD, up to the native

@@ -79,6 +79,8 @@ module mod_physics
   procedure(sub_get_dt), pointer          :: phys_get_dt                 => null()
   procedure(sub_add_source_geom), pointer :: phys_add_source_geom        => null()
   procedure(sub_add_source), pointer      :: phys_add_source             => null()
+  !> Unsplit finite-volume source using the normal magnetic field from the Riemann solver.
+  procedure(sub_add_source_face_divb), pointer :: phys_add_source_face_divb => null()
   procedure(sub_global_source), pointer   :: phys_global_source_after    => null()
   procedure(sub_special_advance), pointer :: phys_special_advance        => null()
   procedure(sub_check_w), pointer         :: phys_check_w                => null()
@@ -261,6 +263,18 @@ module mod_physics
        logical, intent(in)             :: qsourcesplit
        logical, intent(inout)          :: active !< Needs to be set to true when active
      end subroutine sub_add_source
+
+     subroutine sub_add_source_face_divb(qdt, dtfactor, ixI^L, ixO^L, wCT, wCTprim, w, x, &
+          qsourcesplit, active, face_divb)
+       use mod_global_parameters
+       integer, intent(in)             :: ixI^L, ixO^L
+       double precision, intent(in)    :: qdt, dtfactor
+       double precision, intent(in)    :: wCT(ixI^S, 1:nw), wCTprim(ixI^S,1:nw), x(ixI^S, 1:ndim)
+       double precision, intent(inout) :: w(ixI^S, 1:nw)
+       logical, intent(in)             :: qsourcesplit
+       logical, intent(inout)          :: active !< Needs to be set to true when active
+       double precision, intent(in), optional :: face_divb(ixO^S)
+     end subroutine sub_add_source_face_divb
 
      !> Add global source terms on complete domain (potentially implicit)
      subroutine sub_global_source(qdt, qt, active)

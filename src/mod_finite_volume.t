@@ -179,6 +179,7 @@ contains
     double precision, dimension(ixI^S,1:number_species) :: cminC
     double precision, dimension(ixI^S) :: Hspeed
     double precision, dimension(ixO^S) :: inv_volume
+    double precision, allocatable :: face_divb(:^D&)
     double precision, dimension(1:ndim) :: dxinv
     integer :: idims, iw, ix^D, hx^D, ix^L, hxO^L, ixC^L, ixCR^L, kxC^L, kxR^L, ii
     integer :: jdims, jxC^L, hpC^L, hmC^L
@@ -211,6 +212,10 @@ contains
     if(.not.reuse_primitive) then
       wprim=wCT
       call phys_to_primitive(ixI^L,ixI^L,wprim,x)
+    end if
+    if(associated(phys_add_source_face_divb)) then
+      allocate(face_divb(ixO^S))
+      face_divb=zero
     end if
     if(phase/=ct_stage_apply) then
     ! typelimited='previous' (VAC): in the corrector of the Predictor_Corrector stepper with a
@@ -266,6 +271,12 @@ contains
 
        ! special modification of left and right status before flux evaluation
        call phys_modify_wLR(ixI^L,ixCR^L,qt,wLC,wRC,wLp,wRp,sCT,idims)
+
+       if(allocated(face_divb)) then
+         ! EGLM gives both traces the same normal field at this face.
+         face_divb=face_divb+(block%surfaceC(ixO^S,idims)*wLp(ixO^S,iw_mag(idims)) &
+                           -block%surfaceC(hxO^S,idims)*wLp(hxO^S,iw_mag(idims)))
+       end if
 
        ! evaluate physical fluxes according to reconstructed status
        if(mhd_b1_split) b1_split_face_side=-1
@@ -479,9 +490,15 @@ contains
     if(associated(usr_fv_stage_diagnostic)) &
       call usr_fv_stage_diagnostic(fv_before_sources,qdt,ixI^L,ixO^L,idims^LIM,fC,wCT,wnew,x)
 
-    call addsource2(qdt*dble(idimsmax-idimsmin+1)/dble(ndim),& 
-         dtfactor*dble(idimsmax-idimsmin+1)/dble(ndim),&
-         ixI^L,ixO^L,1,nw,qtC,wCT,wprim,qt,wnew,x,.false.,active)
+    if(allocated(face_divb)) then
+      ! All directions contribute to this unsplit source at the same stage time.
+      face_divb=face_divb/block%dvolume(ixO^S)
+      call addsource2(qdt,dtfactor,ixI^L,ixO^L,1,nw,qtC,wCT,wprim,qt,wnew,x,.false.,active,face_divb)
+    else
+      call addsource2(qdt*dble(idimsmax-idimsmin+1)/dble(ndim),&
+           dtfactor*dble(idimsmax-idimsmin+1)/dble(ndim),&
+           ixI^L,ixO^L,1,nw,qtC,wCT,wprim,qt,wnew,x,.false.,active)
+    end if
     if(associated(usr_fv_stage_diagnostic)) &
       call usr_fv_stage_diagnostic(fv_after_sources,qdt,ixI^L,ixO^L,idims^LIM,fC,wCT,wnew,x)
 

@@ -184,6 +184,8 @@ module mod_mhd_phys
   logical, public, protected              :: mhd_glm = .false.
   !> Whether extended GLM-MHD is used with additional sources
   logical, public, protected              :: mhd_glm_extended = .true.
+  !> Use the Riemann face divergence in the extended GLM momentum source.
+  logical, public, protected              :: mhd_glm_face_divb = .false.
   !> Whether TRAC method is used
   logical, public, protected              :: mhd_trac = .false.
   !> Which TRAC method is used
@@ -332,7 +334,7 @@ contains
     logical :: input_b0, input_split, input_blend
 
     namelist /mhd_list/ mhd_energy, mhd_n_tracer, mhd_adiab,&
-      mhd_eta, mhd_eta_hyper, mhd_etah, mhd_eta_ambi, mhd_glm_alpha, mhd_glm_extended, mhd_magnetofriction,&
+      mhd_eta, mhd_eta_hyper, mhd_etah, mhd_eta_ambi, mhd_glm_alpha, mhd_glm_extended, mhd_glm_face_divb, mhd_magnetofriction,&
       mhd_thermal_conduction, mhd_radiative_cooling, mhd_radiative_transfer, mhd_hall, mhd_ambipolar,&
       mhd_ambipolar_sts, mhd_gravity, mhd_rotating_frame,mhd_viscosity, typedivbfix, source_split_divb, divbdiff,&
       typedivbdiff, type_ct, divbwave, &
@@ -356,6 +358,7 @@ contains
       mhd_uawsom_alfven_corr_length0, mhd_hd_mom_conserve_fix
 
     type_ct = 'default'
+    mhd_glm_face_divb = yinyang_enabled
     call read_mhd_list()
     if(yinyang_enabled.and.typedivbfix=='ct') then
       ! Resolve the true-default case as well. This distinguishes an omitted
@@ -374,6 +377,7 @@ contains
       mhd_b1_split=input_split
       mhd_uct_beta_blend=input_blend
     end if
+    mhd_glm_face_divb = mhd_glm_face_divb.and.yinyang_enabled.and.typedivbfix=='glm'
     if(type_ct=='default') then
       type_ct='uct_contact'
       if(yinyang_enabled.and.typedivbfix=='ct') type_ct='uct_hll'
@@ -391,6 +395,24 @@ contains
       end do
     end subroutine read_mhd_list
   end subroutine mhd_read_params
+
+  subroutine mhd_set_yy_glm_defaults()
+    use mod_global_parameters
+    integer :: level
+    logical :: has_riemann_flux
+
+    has_riemann_flux=.false.
+    do level=1,refine_max_level
+      select case(flux_method(level))
+      case(fs_hll,fs_hllc,fs_hllcd,fs_hlld,fs_tvdlf,fs_tvdmu)
+        has_riemann_flux=.true.
+      end select
+    end do
+    mhd_glm_face_divb=mhd_glm_face_divb.and.has_riemann_flux.and.mhd_glm_extended.and. &
+      .not.(B0field.or.mhd_b1_split.or.source_split_divb.or.dimsplit)
+    if(mhd_glm_face_divb) phys_add_source_face_divb => mhd_add_source_face_divb
+    if(yy_world_rank==0) write(*,'(a,l1)') 'Yin-Yang GLM: Riemann face divergence=',mhd_glm_face_divb
+  end subroutine mhd_set_yy_glm_defaults
 
   ! Mesh and solver settings, the seam EMF and all user callbacks are now known.
   subroutine mhd_set_yy_ct_defaults()
@@ -916,6 +938,7 @@ contains
     end if
     phys_add_source          => mhd_add_source
     if(yinyang_enabled.and.type_divb==divb_ct) phys_set_scheme_defaults => mhd_set_yy_ct_defaults
+    if(yinyang_enabled.and.type_divb==divb_glm) phys_set_scheme_defaults => mhd_set_yy_glm_defaults
     phys_check_params        => mhd_check_params
     phys_write_info          => mhd_write_info
     if(mhd_b1_split) phys_step_boundary => mhd_refresh_b1_background
@@ -5701,6 +5724,17 @@ contains
   !> w[iws]=w[iws]+qdt*S[iws,wCT] where S is the source based on wCT within ixO
   subroutine mhd_add_source(qdt,dtfactor,ixI^L,ixO^L,wCT,wCTprim,w,x,qsourcesplit,active)
     use mod_global_parameters
+    integer, intent(in) :: ixI^L, ixO^L
+    double precision, intent(in) :: qdt,dtfactor,wCT(ixI^S,nw),wCTprim(ixI^S,nw),x(ixI^S,ndim)
+    double precision, intent(inout) :: w(ixI^S,nw)
+    logical, intent(in) :: qsourcesplit
+    logical, intent(inout) :: active
+
+    call mhd_add_source_face_divb(qdt,dtfactor,ixI^L,ixO^L,wCT,wCTprim,w,x,qsourcesplit,active)
+  end subroutine mhd_add_source
+
+  subroutine mhd_add_source_face_divb(qdt,dtfactor,ixI^L,ixO^L,wCT,wCTprim,w,x,qsourcesplit,active,face_divb)
+    use mod_global_parameters
     use mod_radiative_cooling, only: radiative_cooling_add_source
     use mod_viscosity, only: viscosity_add_source
     use mod_gravity, only: gravity_add_source
@@ -5712,6 +5746,8 @@ contains
     double precision, intent(inout) :: w(ixI^S,1:nw)
     logical, intent(in)             :: qsourcesplit
     logical, intent(inout)            :: active
+
+    double precision, intent(in), optional :: face_divb(ixO^S)
 
     !TODO local_timestep support is only added for splitting
     ! but not for other nonideal terms such gravity, RC, viscosity,..
@@ -5786,7 +5822,7 @@ contains
         call add_source_linde(qdt,ixI^L,ixO^L,wCT,w,x)
       case (divb_glm)
         active = .true.
-        call add_source_glm(qdt,ixI^L,ixO^L,wCT,w,x)
+        call add_source_glm(qdt,ixI^L,ixO^L,wCT,w,x,face_divb)
       case (divb_powel)
         active = .true.
         call add_source_powel(qdt,ixI^L,ixO^L,wCTprim,w,x)
@@ -5845,7 +5881,7 @@ contains
        call mhd_add_radiation_source(qdt,ixI^L,ixO^L,wCT,wCTprim,w,x,qsourcesplit,active)
     endif
 
-  end subroutine mhd_add_source
+  end subroutine mhd_add_source_face_divb
 
   subroutine mhd_add_radiation_source(qdt,ixI^L,ixO^L,wCT,wCTprim,w,x,qsourcesplit,active)
     use mod_constants
@@ -7038,7 +7074,7 @@ contains
 
   end subroutine add_source_hyperres
 
-  subroutine add_source_glm(qdt,ixI^L,ixO^L,wCT,w,x)
+  subroutine add_source_glm(qdt,ixI^L,ixO^L,wCT,w,x,face_divb)
     ! Add divB related sources to w within ixO
     ! corresponding to Dedner JCP 2002, 175, 645 _equation 24_
     ! giving the EGLM-MHD scheme or GLM-MHD scheme
@@ -7049,6 +7085,7 @@ contains
     double precision, intent(in) :: qdt, wCT(ixI^S,1:nw), x(ixI^S,1:ndim)
     double precision, intent(inout) :: w(ixI^S,1:nw)
 
+    double precision, intent(in), optional :: face_divb(ixO^S)
     double precision:: divb(ixI^S), gradPsi(ixI^S), Ba(ixO^S,1:ndir)
     integer          :: idir
 
@@ -7086,8 +7123,11 @@ contains
         end do
       end if
 
-      ! We calculate now div B
-      call get_divb(wCT,ixI^L,ixO^L,divb, mhd_divb_nth)
+      if(present(face_divb)) then
+        divb(ixO^S)=face_divb
+      else
+        call get_divb(wCT,ixI^L,ixO^L,divb,mhd_divb_nth)
+      end if
 
       ! m = m - qdt b div b
       do idir=1,ndir
