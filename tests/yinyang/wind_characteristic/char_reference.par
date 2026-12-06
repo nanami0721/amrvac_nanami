@@ -1,0 +1,79 @@
+&filelist
+ base_filename='wind'
+ autoconvert=.false.
+/
+&savelist
+ itsave(1,2)=0
+ ditsave_log=1000000
+/
+&stoplist
+ it_max=3
+ time_max=4.0000000000000001d-02
+ final_dt_reduction=.true.
+/
+&methodlist
+ time_stepper='threestep'
+ time_integrator='ssprk3'
+ flux_scheme=1*'hll'
+ limiter=1*'minmod'
+ dimsplit=.false.
+ small_density=1d-10
+ small_pressure=1d-10
+ fix_small_values=.false.
+ check_small_values=.true.
+/
+&meshlist
+ refine_max_level=1
+ block_nx1=16
+ block_nx2=12
+ block_nx3=12
+ domain_nx1=64
+ domain_nx2=24
+ domain_nx3=60
+ xprobmin1=1.0000000000000000d+00
+ xprobmax1=1.8000000000000000d+00
+ xprobmin2=8.3333333333333329d-02
+ xprobmax2=4.1666666666666669d-01
+ xprobmin3=-4.1666666666666669d-01
+ xprobmax3=4.1666666666666669d-01
+ max_blocks=128
+/
+&boundlist
+ typeboundary_min1=8*'special'
+ typeboundary_max1=8*'special'
+ typeboundary_min2=8*'cont'
+ typeboundary_max2=8*'cont'
+ typeboundary_min3=8*'cont'
+ typeboundary_max3=8*'cont'
+/
+&paramlist
+ courantpar=0.40d0
+ typecourant='maxsum'
+/
+&mhd_list
+ typedivbfix='glm'
+ mhd_gravity=.true.
+ mhd_glm_alpha=0d0
+ boundary_divbfix=.false.,.false.,.true.,.true.,.true.,.true.
+ mhd_internal_e=.true.
+/
+&eos_list
+ gamma=1.0500000000000000d+00
+/
+&wind_case
+  coordinate='yinyang'
+  wind_inner_bc='char_reference'
+  synthetic=.true.
+  diagnostics=.true.
+  measure=.false.
+  fix_face_br=.true.
+  parker_br=1.5000000000000000d+00
+  pulse_center=1.3000000000000000d+00
+  pulse_width=2.0000000000000001d-01
+  pulse_amplitude=0.0000000000000000d+00
+  pulse_angle=0.0000000000000000d+00
+  pulse_position=1.0000000000000000d+00,0.0000000000000000d+00,0.0000000000000000d+00
+  probe_radius=1.1250000000000000d+00
+  trace_interval=1.2000000000000000d-01
+  trace_end=3.0000000000000001d-03
+/

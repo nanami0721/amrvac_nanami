@@ -270,7 +270,9 @@ contains
        end if
 
        ! special modification of left and right status before flux evaluation
-       call phys_modify_wLR(ixI^L,ixCR^L,qt,wLC,wRC,wLp,wRp,sCT,idims)
+       if (associated(usr_pre_glm)) &
+         call usr_pre_glm(ixI^L,ixCR^L,qtC,wLC,wRC,wLp,wRp,sCT,idims)
+       call phys_modify_wLR(ixI^L,ixCR^L,merge(qtC,qt,associated(usr_pre_glm)),wLC,wRC,wLp,wRp,sCT,idims)
 
        if(allocated(face_divb)) then
          ! EGLM gives both traces the same normal field at this face.
@@ -344,6 +346,9 @@ contains
        case default
          call mpistop('unkown Riemann flux in finite volume')
        end select
+
+       if (method==fs_hll.and.associated(usr_record_hll)) &
+         call usr_record_hll(ixI^L,ixC^L,qtC,fC(ixI^S,:,idims),sCT,idims)
 
        ! Explicit diffusive flux, Mignone et al. 2005 eq. B19-B21 -- the half of PPM's
        ! dissipation algorithm that this code has never had:

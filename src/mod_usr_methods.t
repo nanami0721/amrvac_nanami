@@ -110,6 +110,9 @@ module mod_usr_methods
 
   ! allow user to specify variables at physical boundaries
   procedure(set_wLR), pointer :: usr_set_wLR => null()
+  ! Optional instrumentation and GLM exterior-state constraint in classical MHD cases.
+  procedure(set_wLR), pointer :: usr_pre_glm => null()
+  procedure(record_flux), pointer :: usr_record_hll => null()
 
   ! allow user to specify the expansion function for the surface of a cross sectional
   ! area of a 1D prominence, along with the analytical derivative of that function and its
@@ -622,6 +625,13 @@ module mod_usr_methods
       !  wRC(ixOmin2^%2ixO^S,mom(1))=wRp(ixOmin2^%2ixO^S,mom(1))*wRp(ixOmin2^%2ixO^S,rho_)
       !end if
     end subroutine set_wLR
+
+    subroutine record_flux(ixI^L,ixO^L,qt,f,s,idir)
+      use mod_global_parameters
+      integer, intent(in) :: ixI^L,ixO^L,idir
+      double precision, intent(in) :: qt, f(ixI^S,1:nwflux)
+      type(state), intent(in) :: s
+    end subroutine record_flux
 
     subroutine set_surface(ixI^L,x,delx,exp_factor,del_exp_factor,exp_factor_primitive)
       use mod_global_parameters
