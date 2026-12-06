@@ -46,6 +46,13 @@ module mod_yinyang
     double precision,allocatable :: packed(:), received(:)
     integer(kind=8) :: mesh_epoch=-1_8
   end type
+  abstract interface
+    subroutine case_wall_update(s)
+      import state
+      type(state),intent(inout) :: s
+    end subroutine
+  end interface
+  procedure(case_wall_update),pointer,public :: yy_case_wall_faces=>null(),yy_case_wall_fluid=>null()
   logical,save :: special_inner_ct=.false.
   public :: yy_runtime_ct_edges, yy_runtime_ct_ghosts, yy_ct_radial_cells
   type yy_runtime_ct_plan
@@ -1108,6 +1115,7 @@ contains
             end do
           end do
         end do
+        if(side==1.and.associated(yy_case_wall_faces))call yy_case_wall_faces(s(g))
         do k=ixGlo3,ixGhi3
           do j=ixGlo2,ixGhi2
             do i=first,last,stride
@@ -1300,7 +1308,7 @@ contains
   subroutine yy_runtime_ct_ghosts(s,sibling_faces_filled)
     type(state),intent(inout) :: s(max_blocks)
     logical,optional,intent(in) :: sibling_faces_filled
-    integer :: l
+    integer :: l,n,g
     logical :: sync_interior
     sync_interior=.true.
     ! After fixed-grid sibling exchange, interpolation reads active donor faces;
@@ -1316,6 +1324,12 @@ contains
     end do
     call yy_ct_radial_faces(s)
     call yy_sync_ct_state(s,phys_ct_sync_center)
+    if(associated(yy_case_wall_fluid))then
+      do n=1,igridstail
+        g=igrids(n)
+        if(node(pig1_,g)==1)call yy_case_wall_fluid(s(g))
+      end do
+    end if
   end subroutine
 
   ! Supply radial cell donors before angular primitive interpolation. Final

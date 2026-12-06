@@ -1,0 +1,63 @@
+&filelist
+ base_filename='char_ct'
+ autoconvert=.false.
+/
+&savelist
+ itsave(1,1)=0
+ itsave(1,2)=0
+ ditsave_log=1
+ ditsave_dat=3
+/
+&stoplist
+ it_max=3
+/
+&methodlist
+ ct_stage_split=T
+ yy_ct_experimental=T
+ time_stepper='threestep'
+ flux_scheme=20*'hll'
+ limiter=20*'vanleer'
+/
+&boundlist
+ typeboundary_min1=5*'special',3*'cont'
+ typeboundary_max1=8*'cont'
+ typeboundary_min2=8*'cont'
+ typeboundary_max2=8*'cont'
+ typeboundary_min3=8*'cont'
+ typeboundary_max3=8*'cont'
+/
+&meshlist
+ max_blocks=128
+ refine_max_level=1
+ block_nx1=16
+ block_nx2=10
+ block_nx3=10
+ domain_nx1=32
+ domain_nx2=40
+ domain_nx3=100
+ xprobmin1=1.8d0
+ xprobmax1=2.5
+ xprobmin2=0.08333333333333333
+ xprobmax2=0.4166666666666667
+ xprobmin3=-0.4166666666666667
+ xprobmax3=0.4166666666666667
+/
+&paramlist
+ dtpar=0.00025d0
+ courantpar=0.3d0
+/
+&mhd_list
+ mhd_internal_e=T
+ mhd_gravity=T
+ typedivbfix='ct'
+ type_ct='uct_hll'
+ boundary_divbfix=6*.false.
+/
+
+&eos_list
+ gamma=1.05d0
+/
+&off_init
+ variant=3
+ wind_inner_bc='char_reference'
+/
