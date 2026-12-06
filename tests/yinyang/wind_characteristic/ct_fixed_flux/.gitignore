@@ -1,0 +1,9 @@
+*.bin
+*.dat
+*.dat.yy*
+*.log
+*.npz
+*-fidelity.json
+__pycache__/
+amrvac
+data/

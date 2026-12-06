@@ -28,6 +28,7 @@
 /
 &meshlist
  max_blocks=128
+ qstretch_baselevel(1)=1.d0
  refine_max_level=1
  block_nx1=16
  block_nx2=10

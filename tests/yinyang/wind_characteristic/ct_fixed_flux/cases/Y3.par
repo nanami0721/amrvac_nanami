@@ -1,0 +1,4 @@
+&off_init
+ variant=3
+ wind_inner_bc='char_reference'
+/

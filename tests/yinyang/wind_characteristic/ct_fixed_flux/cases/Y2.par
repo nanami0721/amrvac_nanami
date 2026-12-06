@@ -1,0 +1,4 @@
+&off_init
+ variant=2
+ wind_inner_bc='legacy'
+/

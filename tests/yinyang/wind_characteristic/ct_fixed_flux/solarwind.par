@@ -1,0 +1,68 @@
+&filelist
+ base_filename='data/polytropic'
+ autoconvert=.false.
+/
+&savelist
+ itsave(1,1)=0
+ itsave(1,2)=0
+ ditsave_log=10
+ tsave_dat(1:3)=8.d0,18.d0,20.d0
+/
+&stoplist
+ time_max=20.d0
+ wall_time_max=71.5d0
+ final_dt_reduction=T
+/
+&methodlist
+ small_density=1.d-7
+ small_pressure=1.d-7
+ small_values_method='replace'
+ fix_small_values=T
+ check_small_values=T
+ ct_stage_split=T
+ yy_ct_experimental=T
+ time_stepper='threestep'
+ flux_scheme=20*'hll'
+ limiter=20*'vanleer'
+/
+&boundlist
+ typeboundary_min1=5*'special',3*'cont'
+ typeboundary_max1=8*'cont'
+ typeboundary_min2=8*'cont'
+ typeboundary_max2=8*'cont'
+ typeboundary_min3=8*'cont'
+ typeboundary_max3=8*'cont'
+/
+&meshlist
+ stretch_dim(1)='uni'
+ qstretch_baselevel(1)=1.00385144640014334d0
+ max_blocks=128
+ refine_max_level=1
+ block_nx1=20
+ block_nx2=16
+ block_nx3=20
+ domain_nx1=600
+ domain_nx2=96
+ domain_nx3=280
+ xprobmin1=1.8d0
+ xprobmax1=20.d0
+ xprobmin2=0.11666666666666667
+ xprobmax2=0.38333333333333336
+ xprobmin3=-0.3888888888888889
+ xprobmax3=0.3888888888888889
+/
+&paramlist
+ typecourant="maxsum"
+ courantpar=0.5d0
+/
+&mhd_list
+ mhd_internal_e=T
+ mhd_gravity=T
+ typedivbfix='ct'
+ type_ct='uct_hll'
+ boundary_divbfix=6*.false.
+/
+
+&eos_list
+ gamma=1.05d0
+/
