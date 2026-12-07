@@ -45,6 +45,7 @@ contains
          phys_to_prolong, phys_from_prolong
     use mod_global_parameters
     use mod_amr_fct, only: old_neighbors
+    use mod_b0, only: b1_add_background, b1_remove_background
   
     integer, dimension(2^D&), intent(in) :: child_igrid, child_ipe
     integer, intent(in) :: igrid, ipe
@@ -59,6 +60,10 @@ contains
     !   phys_to_primitive: standard (rho, v, p) — used with prolongprimitive
     ! the conversions may read block%B0
     block=>ps(igrid)
+    if(b1_split_amr) then
+      call b1_add_background(ixG^LL,ix^L,block%w,block%B01)
+      block%ws=block%ws+block%B01s
+    end if
     if(associated(phys_to_prolong)) then
       call phys_to_prolong(ixG^LL,ix^L,ps(igrid)%w,ps(igrid)%x)
     else if(prolongprimitive) then
@@ -91,6 +96,10 @@ contains
     else if (prolongprimitive) then
       call phys_to_conserved(ixG^LL,ix^L,ps(igrid)%w,ps(igrid)%x)
     end if
+    if(b1_split_amr) then
+      call b1_remove_background(ixG^LL,ix^L,block%w,block%B01)
+      block%ws=block%ws-block%B01s
+    end if
 
   end subroutine prolong_grid
   
@@ -101,6 +110,8 @@ contains
          phys_to_prolong, phys_from_prolong
     use mod_global_parameters
     use mod_amr_fct, only: already_fine, prolong_2nd_stg
+    use mod_b0, only: b1_rebuild_from_faces, b1_remove_background
+    use mod_yinyang, only: yy_case_amr_wall_refine
   
     integer, intent(in) :: ixCo^L, igridFi, igridCo
     double precision, intent(in) :: dxCo^D, xComin^D, dxFi^D, xFimin^D
@@ -111,7 +122,7 @@ contains
     double precision :: slope(nw,ndim)
     double precision :: eta^D
     integer :: ixCo^D, jxCo^D, hxCo^D, ixFi^D, ix^D, idim, iw, ixCg^L, el
-    logical :: fine_^L
+    logical :: fine_^L, frozen_fine_^L
   
     associate(wCo=>sCo%w, wFi=>sFi%w)
     ixCg^L=ixCo^L;
@@ -176,7 +187,19 @@ contains
     {end do\}
     if(stagger_grid) then
       call already_fine(sFi,igridFi,fine_^L)
+      frozen_fine_^L=fine_^L;
+      if(b1_split_amr.and.associated(yy_case_amr_wall_refine)) then
+        if(sFi%is_physical_boundary(1)) then
+          call yy_case_amr_wall_refine(sFi)
+          {^IFTHREED
+          call match_refined_wall_flux(sCo,sFi,ixCo^L)
+          }
+          fine_min1=.true.
+        end if
+      end if
       call prolong_2nd_stg(sCo,sFi,ixCo^L,ixM^LL,dxCo^D,xComin^D,dxFi^D,xFimin^D,.false.,fine_^L)
+      if(b1_split_amr) call prolong_2nd_stg(sCo,sFi,ixCo^L,ixM^LL,dxCo^D,xComin^D,dxFi^D,xFimin^D, &
+        .false.,frozen_fine_^L,frozen=.true.)
     end if
   
     ! Convert child cells from prolongation space to conserved.
@@ -214,11 +237,43 @@ contains
     ! Symptom: only the energy slot of newly refined blocks was destroyed (rho/m/Ne within 4%
     ! of untouched blocks, e 5.7e6x too large), dt collapsing 1.9E-04 -> 2.7E-20 at the first
     ! regrid. Invisible whenever fix_small_values=.false., because that skips this call.
+    if(b1_split_amr) then
+      call b1_rebuild_from_faces(sFi)
+      call b1_remove_background(ixG^LL,ixM^LL,wFi,sFi%B01)
+      sFi%ws=sFi%ws-sFi%B01s
+    end if
     if(fix_small_values) call phys_handle_small_values(prolongprimitive,wFi,sFi%x,ixG^LL,ixM^LL,'prolong_2nd')
     end associate
   
   end subroutine prolong_2nd
   
+  {^IFTHREED
+  ! Anchor the prescribed child distribution to the current native parent
+  ! flux before divergence-preserving CT places the interior child faces.
+  ! It is the total field here; the frozen prolongation has its own mask.
+  subroutine match_refined_wall_flux(coarse,child,ixCo^L)
+    use mod_global_parameters
+    type(state),intent(in) :: coarse
+    type(state),intent(inout) :: child
+    integer,intent(in) :: ixCo^L
+    integer :: face,j,k,jf,kf
+    double precision :: parent_flux,area(2,2),flux(2,2)
+    face=ixMlo1-1
+    do k=ixComin3,ixComax3
+      kf=ixMlo3+2*(k-ixComin3)
+      do j=ixComin2,ixComax2
+        jf=ixMlo2+2*(j-ixComin2)
+        parent_flux=coarse%ws(face,j,k,1)*coarse%surfaceC(face,j,k,1)
+        area=child%surfaceC(face,jf:jf+1,kf:kf+1,1)
+        flux=child%ws(face,jf:jf+1,kf:kf+1,1)*area
+        flux=flux+area*((parent_flux-sum(flux))/sum(area))
+        flux(2,2)=parent_flux-(flux(1,1)+flux(2,1)+flux(1,2))
+        child%ws(face,jf:jf+1,kf:kf+1,1)=flux/area
+      end do
+    end do
+  end subroutine match_refined_wall_flux
+  }
+
   !> do 1st order prolongation
   subroutine prolong_1st(wCo,ixCo^L,wFi,xFi)
     use mod_global_parameters

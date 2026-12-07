@@ -92,8 +92,10 @@ effective values on Yin–Yang.
 
 The `yy_ct_covariant_seam_emf` setting selects how CT transfers the
 electric-field line integrals between patches. It defaults to true for
-fixed-grid Yin–Yang CT. GLM disables CT options. Other CT geometries
-disable the Yin–Yang options and may still opt into `ct_stage_split`.
+fixed-grid Yin–Yang CT. Yin–Yang CT with AMR uses its ordinary edge transfer
+by default and accepts an explicit `T` for the covariant path. An explicit
+covariant setting on AMR requires Yin–Yang CT. GLM disables CT options,
+and other CT geometries may opt into `ct_stage_split`.
 
 ## Static potential-field splitting with CT
 
@@ -156,10 +158,15 @@ throughout. To keep the B1-only jump, set `mhd_uct_beta_blend=.false.`.
 An explicit `yy_ct_covariant_seam_emf=.false.` also disables automatic
 beta weighting. The startup log prints the three effective choices.
 
-B1 splitting requires a fixed three-dimensional grid, global time steps,
-ideal MHD, HLL, and either internal energy or split total energy.
-Selecting AMR or TVDLF keeps the existing Yin–Yang CT method. GLM and
-ordinary spherical CT keep their own defaults. To request B1 splitting
+B1 splitting requires a three-dimensional grid, global time steps,
+ideal MHD, HLL, and either internal energy or split total energy. Yin–Yang
+CT with AMR supports zero prescribed B00 through explicit
+`mhd_b1_split=T`. It uses continuous radial walls by default. Special
+inner walls can supply physical total-field callbacks, as exercised by
+the [0415 OFF case](../tests/yinyang/wind_characteristic/ct_fixed_flux/off_amr/README.md).
+For beta weighting in this AMR mode,
+set both `yy_ct_covariant_seam_emf=T` and `mhd_uct_beta_blend=T`.
+GLM and ordinary spherical CT keep their own defaults. To request B1 splitting
 on these other supported fixed-grid geometries/methods, set
 `mhd_b1_split=.true.` and `B0field=.true.` with a current-free B00.
 Use UCT-HLL for CT or `typedivbfix='glm'` and `usr_set_B0` for GLM.

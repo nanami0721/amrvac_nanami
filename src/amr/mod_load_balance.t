@@ -9,6 +9,7 @@ contains
     use mod_space_filling_curve
     use mod_amr_solution_node, only: getnode,putnode
     use mod_functions_forest, only: change_ipe_tree_leaf
+    use mod_b0, only: rebuild_split_background
 
     integer :: Morton_no, recv_igrid, recv_ipe, send_igrid, send_ipe, igrid, ipe
     !> MPI recv send variables for AMR
@@ -16,7 +17,8 @@ contains
     integer, dimension(:), allocatable :: recvrequest, sendrequest
     integer, dimension(:,:), allocatable :: recvstatus, sendstatus
     !> MPI recv send variables for staggered-variable AMR
-    integer :: itag_stg
+    integer :: itag_stg, nrecv_frozen, nsend_frozen
+    integer,allocatable :: moved_in(:)
     integer, dimension(:), allocatable :: recvrequest_stg, sendrequest_stg
     integer, dimension(:,:), allocatable :: recvstatus_stg, sendstatus_stg
 
@@ -43,6 +45,9 @@ contains
     recvrequest=MPI_REQUEST_NULL
     sendrequest=MPI_REQUEST_NULL
 
+    nrecv_frozen=0
+    nsend_frozen=0
+    if(b1_split_amr) allocate(moved_in(max_blocks))
     if(stagger_grid) then
       allocate(recvstatus_stg(MPI_STATUS_SIZE,max_blocks*^ND),recvrequest_stg(max_blocks*^ND), &
              sendstatus_stg(MPI_STATUS_SIZE,max_blocks*^ND),sendrequest_stg(max_blocks*^ND))
@@ -82,6 +87,19 @@ contains
     if (isend>0) then
       call MPI_WAITALL(isend,sendrequest,sendstatus,ierrmpi)
       if(stagger_grid) call MPI_WAITALL(isend,sendrequest_stg,sendstatus_stg,ierrmpi)
+    end if
+    if(b1_split_amr) then
+      if(nrecv_frozen>0) call MPI_WAITALL(nrecv_frozen,recvrequest_stg(max_blocks+1:), &
+                                       recvstatus_stg(:,max_blocks+1:),ierrmpi)
+      if(nsend_frozen>0) call MPI_WAITALL(nsend_frozen,sendrequest_stg(max_blocks+1:), &
+                                       sendstatus_stg(:,max_blocks+1:),ierrmpi)
+      if(nrecv_frozen>0) call MPI_WAITALL(nrecv_frozen,recvrequest_stg(2*max_blocks+1:), &
+                                       recvstatus_stg(:,2*max_blocks+1:),ierrmpi)
+      if(nsend_frozen>0) call MPI_WAITALL(nsend_frozen,sendrequest_stg(2*max_blocks+1:), &
+                                       sendstatus_stg(:,2*max_blocks+1:),ierrmpi)
+      do igrid=1,nrecv_frozen
+        call rebuild_split_background(ps(moved_in(igrid)))
+      end do
     end if
 
     deallocate(recvstatus,recvrequest,sendstatus,sendrequest)
@@ -137,6 +155,14 @@ contains
           itag=recv_igrid+max_blocks
           call MPI_IRECV(ps(recv_igrid)%ws,1,type_block_io_stg,send_ipe,itag, &
                icomm,recvrequest_stg(irecv),ierrmpi)
+          if(b1_split_amr) then
+            nrecv_frozen=nrecv_frozen+1
+            moved_in(nrecv_frozen)=recv_igrid
+            call MPI_IRECV(ps(recv_igrid)%B01s,1,type_block_io_stg,send_ipe,itag, &
+                 icomm,recvrequest_stg(max_blocks+nrecv_frozen),ierrmpi)
+            call MPI_IRECV(ps(recv_igrid)%B01,size(ps(recv_igrid)%B01),MPI_DOUBLE_PRECISION,send_ipe,itag, &
+                 icomm,recvrequest_stg(2*max_blocks+nrecv_frozen),ierrmpi)
+          end if
         end if
 
       end subroutine lb_recv
@@ -161,6 +187,13 @@ contains
           itag=recv_igrid+max_blocks
           call MPI_ISEND(ps(send_igrid)%ws,1,type_block_io_stg,recv_ipe,itag, &
                          icomm,sendrequest_stg(isend),ierrmpi)
+          if(b1_split_amr) then
+            nsend_frozen=nsend_frozen+1
+            call MPI_ISEND(ps(send_igrid)%B01s,1,type_block_io_stg,recv_ipe,itag, &
+                           icomm,sendrequest_stg(max_blocks+nsend_frozen),ierrmpi)
+            call MPI_ISEND(ps(send_igrid)%B01,size(ps(send_igrid)%B01),MPI_DOUBLE_PRECISION,recv_ipe,itag, &
+                           icomm,sendrequest_stg(2*max_blocks+nsend_frozen),ierrmpi)
+          end if
         end if
 
       end subroutine lb_send

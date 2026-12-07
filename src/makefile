@@ -98,6 +98,7 @@ mod_ard_phys.o: mod_particles.mod
 mod_ard_phys.o: mod_physics.mod
 mod_ard_phys.o: mod_usr_methods.mod
 mod_ard_phys.o: mod_variables.mod
+mod_b0.o: mod_physics.mod
 mod_b0.o: mod_comm_lib.mod
 mod_b0.o: mod_geometry.mod
 mod_b0.o: mod_global_parameters.mod
@@ -134,8 +135,10 @@ mod_calculate_xw.o: mod_global_parameters.mod
 mod_calculate_xw.o: mod_limiter.mod
 mod_calculate_xw.o: mod_physics.mod
 mod_calculate_xw.o: mod_usr_methods.mod
+mod_coarsen.o: mod_b0.mod
 mod_coarsen.o: mod_global_parameters.mod
 mod_coarsen.o: mod_physics.mod
+mod_coarsen_refine.o: mod_b0.mod
 mod_coarsen_refine.o: mod_amr_fct.mod
 mod_coarsen_refine.o: mod_amr_neighbors.mod
 mod_coarsen_refine.o: mod_amr_solution_node.mod
@@ -266,6 +269,7 @@ mod_eos_pi_tables.o: mod_global_parameters.mod
 mod_eos_shared_functions.o: mod_eos_container.mod
 mod_eos_shared_functions.o: mod_global_parameters.mod
 mod_eos_shared_functions.o: mod_physics.mod
+mod_errest.o: mod_b0.mod
 mod_errest.o: mod_comm_lib.mod
 mod_errest.o: mod_forest.mod
 mod_errest.o: mod_global_parameters.mod
@@ -355,6 +359,7 @@ mod_geometry.o: mod_global_parameters.mod
 mod_geometry.o: mod_limiter.mod
 mod_geometry.o: mod_ppm.mod
 mod_geometry.o: mod_usr_methods.mod
+mod_ghostcells_update.o: mod_b0.mod
 mod_ghostcells_update.o: mod_amr_fct.mod
 mod_ghostcells_update.o: mod_boundary_conditions.mod
 mod_ghostcells_update.o: mod_coarsen.mod
@@ -511,6 +516,7 @@ mod_limiter.o: mod_mp5.mod
 mod_limiter.o: mod_ppm.mod
 mod_limiter.o: mod_venk.mod
 mod_limiter.o: mod_weno.mod
+mod_load_balance.o: mod_b0.mod
 mod_load_balance.o: mod_amr_solution_node.mod
 mod_load_balance.o: mod_forest.mod
 mod_load_balance.o: mod_functions_forest.mod
@@ -580,6 +586,7 @@ mod_mhd_hllc.o: mod_functions_bfield.mod
 mod_mhd_hllc.o: mod_global_parameters.mod
 mod_mhd_hllc.o: mod_mhd_phys.mod
 mod_mhd_hllc.o: mod_physics_hllc.mod
+mod_mhd_phys.o: mod_limiter.mod
 mod_mhd_phys.o: mod_b0.mod
 mod_mhd_phys.o: mod_cak_force.mod
 mod_mhd_phys.o: mod_comm_lib.mod
@@ -727,6 +734,8 @@ mod_random_heating_3D.o: mod_geometry.mod
 mod_random_heating_3D.o: mod_global_parameters.mod
 mod_rbsl.o: mod_geometry.mod
 mod_rbsl.o: mod_global_parameters.mod
+mod_refine.o: mod_yinyang.mod
+mod_refine.o: mod_b0.mod
 mod_refine.o: mod_amr_fct.mod
 mod_refine.o: mod_amr_solution_node.mod
 mod_refine.o: mod_global_parameters.mod
@@ -903,6 +912,8 @@ mod_wb_atmosphere.o: mod_comm_lib.mod
 mod_wb_atmosphere.o: mod_global_parameters.mod
 mod_weno.o: mod_global_parameters.mod
 mod_weno.o: mod_physics.mod
+mod_yinyang.o: mod_usr_methods.mod
+mod_yinyang.o: mod_b0.mod
 mod_yinyang.o: mod_comm_lib.mod
 mod_yinyang.o: mod_forest.mod
 mod_yinyang.o: mod_global_parameters.mod

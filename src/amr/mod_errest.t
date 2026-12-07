@@ -7,6 +7,17 @@ module mod_errest
  
 contains
 
+  ! Existing user callbacks receive the native state. Built-in scores, and
+  ! the built-in score's threshold callback, see its physical variables.
+  subroutine b1_estimator_state(s,w)
+    use mod_global_parameters
+    use mod_b0, only: b1_add_background
+    type(state),intent(in) :: s
+    double precision,intent(out) :: w(ixG^T,nw)
+    w=s%w
+    call b1_add_background(ixG^LL,ixG^LL,w,s%B0(:^D&,:,0))
+  end subroutine b1_estimator_state
+
   !> Do all local error estimation which determines (de)refinement
   subroutine errest
     use mod_forest, only: refine, buffer
@@ -86,7 +97,9 @@ contains
 
     w(ixG^T,1:nw)=ps(igrid)%w(ixG^T,1:nw)
 
-    if(B0field .and. allocated(iw_mag)) then
+    if(b1_split_amr) then
+      call b1_estimator_state(ps(igrid),w)
+    else if(B0field .and. allocated(iw_mag)) then
       if(phys_energy) &
         w(ixG^T,iw_e)=w(ixG^T,iw_e)+0.5d0*sum(ps(igrid)%B0(ixG^T,:,0)**2,dim=ndim+1) &
                         + sum(w(ixG^T,iw_mag(:))*ps(igrid)%B0(ixG^T,:,0),dim=ndim+1)
@@ -216,6 +229,7 @@ contains
     double precision :: epsilon, threshold, wtol(1:nw), xtol(1:ndim)
     double precision, dimension(ixM^T) :: numerator, denominator, error
     double precision, dimension(ixG^T) :: dp, dm, dref, tmp1
+    double precision :: w(ixG^T,nw)
     integer :: iflag, idims, level
     integer :: ix^L, hx^L, jx^L, ix^D
     logical, dimension(ixG^T) :: refineflag, coarsenflag
@@ -223,6 +237,11 @@ contains
     epsilon=1.0d-6
     level=node(plevel_,igrid)
     ix^L=ixM^LL;
+    if(b1_split_amr) then
+      call b1_estimator_state(ps(igrid),w)
+    else
+      w=ps(igrid)%w
+    end if
 
     error=zero
     do iflag=1,nw+1
@@ -243,16 +262,16 @@ contains
           jx^L=ix^L+kr(^D,idims);
           if (iflag<=nw) then
             if (logflag(iflag)) then
-              dp(ix^S)=dlog10(ps(igrid)%w(jx^S,iflag))-dlog10(ps(igrid)%w(ix^S,iflag))
-              dm(ix^S)=dlog10(ps(igrid)%w(ix^S,iflag))-dlog10(ps(igrid)%w(hx^S,iflag))
-              dref(ixM^T)=dabs(dlog10(ps(igrid)%w(jx^S,iflag)))&
-                         + 2.0d0 * dabs(dlog10(ps(igrid)%w(ixM^T,iflag))) &
-                         + dabs(dlog10(ps(igrid)%w(hx^S,iflag)))
+              dp(ix^S)=dlog10(w(jx^S,iflag))-dlog10(w(ix^S,iflag))
+              dm(ix^S)=dlog10(w(ix^S,iflag))-dlog10(w(hx^S,iflag))
+              dref(ixM^T)=dabs(dlog10(w(jx^S,iflag)))&
+                         + 2.0d0 * dabs(dlog10(w(ixM^T,iflag))) &
+                         + dabs(dlog10(w(hx^S,iflag)))
             else
-              dp(ix^S)=ps(igrid)%w(jx^S,iflag)-ps(igrid)%w(ix^S,iflag)
-              dm(ix^S)=ps(igrid)%w(ix^S,iflag)-ps(igrid)%w(hx^S,iflag)
-              dref(ixM^T)=dabs(ps(igrid)%w(jx^S,iflag))+2.0d0*dabs(ps(igrid)%w(ixM^T,iflag)) &
-                          +dabs(ps(igrid)%w(hx^S,iflag))
+              dp(ix^S)=w(jx^S,iflag)-w(ix^S,iflag)
+              dm(ix^S)=w(ix^S,iflag)-w(hx^S,iflag)
+              dref(ixM^T)=dabs(w(jx^S,iflag))+2.0d0*dabs(w(ixM^T,iflag)) &
+                          +dabs(w(hx^S,iflag))
             end if
           else
             if (logflag(iflag)) then
@@ -284,7 +303,7 @@ contains
     {do ix^DB=ixMlo^DB,ixMhi^DB\}
 
        if (associated(usr_refine_threshold)) then
-          wtol(1:nw)   = ps(igrid)%w(ix^D,1:nw)
+          wtol(1:nw)   = w(ix^D,1:nw)
           xtol(1:ndim) = ps(igrid)%x(ix^D,1:ndim)
           call usr_refine_threshold(wtol, xtol, threshold, global_time, level)
        end if

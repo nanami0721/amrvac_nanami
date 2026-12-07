@@ -395,6 +395,77 @@ contains
   !> do update ghost cells of all blocks including physical boundaries
   subroutine getbc(time,qdt,psb,nwstart,nwbc,yy_sts_energy)
     use mod_global_parameters
+    use mod_b0, only: b1_add_background, b1_remove_background, b1_rebuild_from_faces
+    use mod_comm_lib, only: mpistop
+    double precision,intent(in) :: time,qdt
+    type(state),target,intent(inout) :: psb(max_blocks)
+    integer,intent(in) :: nwstart,nwbc
+    logical,optional,intent(in) :: yy_sts_energy
+    type face_buffer
+      double precision,allocatable :: total(:^D&,:), evolved(:^D&,:), frozen(:^D&,:), cells(:^D&,:)
+    end type face_buffer
+    type(face_buffer),allocatable :: work(:)
+    integer :: n,g,c,ixS^L,ixA^L,hx^L
+    logical :: unchanged_faces(ixMlo^D-1:ixMhi^D,nws),unchanged_cells(ixM^T)
+
+    if(.not.b1_split_amr) then
+      call getbc_native(time,qdt,psb,nwstart,nwbc,.false.,yy_sts_energy)
+      return
+    end if
+
+    ! Both passes use the same native and overset face operators, including the
+    ! nonlinear divergence-preserving prolongation. Cell exchange is done once,
+    ! in physical variables, and only the total pass synchronizes fluid energy.
+    if(nwstart/=1.or.nwbc/=nw) call mpistop('Yin-Yang B1 AMR requires full-state ghost exchange')
+    allocate(work(igridstail))
+    ixA^L=ixM^LL;
+    ixAmin^D=ixMlo^D-1;
+    do n=1,igridstail
+      g=igrids(n)
+      allocate(work(n)%evolved(ixA^S,nws),work(n)%frozen(ixA^S,nws),work(n)%cells(ixM^T,ndir+1))
+      work(n)%evolved=psb(g)%ws(ixA^S,:)
+      work(n)%frozen=psb(g)%B01s(ixA^S,:)
+      work(n)%cells(ixM^T,1:ndir)=psb(g)%w(ixM^T,iw_mag(:))
+      work(n)%cells(ixM^T,ndir+1)=psb(g)%w(ixM^T,iw_e)
+      call b1_add_background(ixG^LL,ixG^LL,psb(g)%w,psb(g)%B01)
+      psb(g)%ws=psb(g)%ws+psb(g)%B01s
+      call move_alloc(psb(g)%ws,work(n)%total)
+      ixS^L=psb(g)%ixGs^L;
+      allocate(psb(g)%ws(ixS^S,nws))
+      psb(g)%ws=psb(g)%B01s
+    end do
+    call getbc_native(time,qdt,psb,nwstart,nwbc,.true.)
+    do n=1,igridstail
+      g=igrids(n)
+      psb(g)%B01s=psb(g)%ws
+      call move_alloc(work(n)%total,psb(g)%ws)
+      call b1_rebuild_from_faces(psb(g),work(n)%frozen)
+    end do
+    call getbc_native(time,qdt,psb,nwstart,nwbc,.false.,yy_sts_energy)
+    do n=1,igridstail
+      g=igrids(n)
+      ! Preserve native values exactly where the CT operators left the active
+      ! faces alone. A representation round trip must do no work on such cells
+      ! (in particular, on an unchanged leaf whose owning rank has changed).
+      unchanged_faces=psb(g)%ws(ixA^S,:)==work(n)%evolved+work(n)%frozen .and. &
+                      psb(g)%B01s(ixA^S,:)==work(n)%frozen
+      call b1_remove_background(ixG^LL,ixG^LL,psb(g)%w,psb(g)%B01)
+      psb(g)%ws=psb(g)%ws-psb(g)%B01s
+      where(unchanged_faces) psb(g)%ws(ixA^S,:)=work(n)%evolved
+      unchanged_cells=.true.
+      do c=1,ndim
+        hx^L=ixM^LL-kr(c,^D);
+        unchanged_cells=unchanged_cells.and.unchanged_faces(ixM^T,c).and.unchanged_faces(hx^S,c)
+      end do
+      do c=1,ndir
+        where(unchanged_cells) psb(g)%w(ixM^T,iw_mag(c))=work(n)%cells(ixM^T,c)
+      end do
+      where(unchanged_cells) psb(g)%w(ixM^T,iw_e)=work(n)%cells(ixM^T,ndir+1)
+    end do
+  end subroutine getbc
+
+  subroutine getbc_native(time,qdt,psb,nwstart,nwbc,frozen_transfer,yy_sts_energy)
+    use mod_global_parameters
     use mod_physics
     use mod_usr_methods, only: usr_prepare_boundary
     use mod_coarsen, only: coarsen_grid
@@ -409,6 +480,7 @@ contains
     integer, intent(in)               :: nwstart ! Fill from nwstart
     integer, intent(in)               :: nwbc    ! Number of variables to fill
 
+    logical,intent(in)               :: frozen_transfer ! only native and overset face halos
     logical, optional, intent(in)     :: yy_sts_energy ! e_ holds internal energy during MHD conduction
 
     double precision :: tbc(3)
@@ -461,7 +533,10 @@ contains
     !$OMP PARALLEL DO SCHEDULE(dynamic) PRIVATE(igrid)
     do iigrid=1,igridstail; igrid=igrids(iigrid);
       if(any(neighbor_type(:^D&,igrid)==neighbor_coarse)) then
-        call coarsen_grid(psb(igrid),ixG^LL,ixM^L,psc(igrid),ixCoG^L,ixCoM^L)
+        ! The split passes share scratch, while restriction and native
+        ! exchange write only the coarse faces used by this pass.
+        if(b1_split_amr) psc(igrid)%ws=zero
+        call coarsen_grid(psb(igrid),ixG^LL,ixM^L,psc(igrid),ixCoG^L,ixCoM^L,faces_only=frozen_transfer)
       end if
     end do
     !$OMP END PARALLEL DO
@@ -631,6 +706,12 @@ contains
       call gc_prolong(igrid)
     end do
     !$OMP END PARALLEL DO
+
+    if(frozen_transfer) then
+      call yy_runtime_ct_ghosts(psb,sibling_faces_filled=.true.,faces_only=.true.)
+      time_bc=time_bc+timer_close(tbc)
+      return
+    end if
 
     ! Mixed-level radial corners follow the receiving block's physical BC.
     ! Supply its angular ghosts inside the radial domain before that BC runs.
@@ -834,27 +915,29 @@ contains
 
         ipe_neighbor=neighbor(2,i^D,igrid)
         if (ipe_neighbor/=mype) then
-           irecv_c=irecv_c+1
            itag=(3**^ND+4**^ND)*(igrid-1)+{(i^D+1)*3**(^D-1)+}
-           if(ghostcell_sibling_recv_buffer) then
-             nsibling=nsibling+1
-             associate(msg=>sibling_recv(nsibling))
-               msg%grid=igrid
-               ^D&msg%dir^D=i^D;
-               ixR^L=ixR_srl_^L(i^D);
-               ^D&extents(^D)=ixRmax^D-ixRmin^D+1;
-               extents(ndim+1)=nwbc
-               if(allocated(msg%values)) then
-                 extents(ndim+1)=max(nwbc,size(msg%values,ndim+1))
-                 if(any(shape(msg%values)/=extents)) deallocate(msg%values)
-               end if
-               if(.not.allocated(msg%values)) allocate(msg%values(ixR^S,extents(ndim+1)))
-               call MPI_IRECV(msg%values,product(extents(1:ndim))*nwbc,MPI_DOUBLE_PRECISION, &
+           if(.not.frozen_transfer) then
+             irecv_c=irecv_c+1
+             if(ghostcell_sibling_recv_buffer) then
+               nsibling=nsibling+1
+               associate(msg=>sibling_recv(nsibling))
+                 msg%grid=igrid
+                 ^D&msg%dir^D=i^D;
+                 ixR^L=ixR_srl_^L(i^D);
+                 ^D&extents(^D)=ixRmax^D-ixRmin^D+1;
+                 extents(ndim+1)=nwbc
+                 if(allocated(msg%values)) then
+                   extents(ndim+1)=max(nwbc,size(msg%values,ndim+1))
+                   if(any(shape(msg%values)/=extents)) deallocate(msg%values)
+                 end if
+                 if(.not.allocated(msg%values)) allocate(msg%values(ixR^S,extents(ndim+1)))
+                 call MPI_IRECV(msg%values,product(extents(1:ndim))*nwbc,MPI_DOUBLE_PRECISION, &
+                                ipe_neighbor,itag,icomm,recvrequest_c_sr(irecv_c),ierrmpi)
+               end associate
+             else
+               call MPI_IRECV(psb(igrid)%w,1,type_recv_srl(i^D), &
                               ipe_neighbor,itag,icomm,recvrequest_c_sr(irecv_c),ierrmpi)
-             end associate
-           else
-             call MPI_IRECV(psb(igrid)%w,1,type_recv_srl(i^D), &
-                            ipe_neighbor,itag,icomm,recvrequest_c_sr(irecv_c),ierrmpi)
+             end if
            end if
            if(stagger_grid) then
              irecv_srl=irecv_srl+1
@@ -876,10 +959,12 @@ contains
            inc^DB=2*i^DB+ic^DB\}
            ipe_neighbor=neighbor_child(2,inc^D,igrid)
            if (ipe_neighbor/=mype) then
-              irecv_c=irecv_c+1
               itag=(3**^ND+4**^ND)*(igrid-1)+3**^ND+{inc^D*4**(^D-1)+}
-              call MPI_IRECV(psb(igrid)%w,1,type_recv_r(inc^D), &
-                             ipe_neighbor,itag,icomm,recvrequest_c_sr(irecv_c),ierrmpi)
+              if(.not.frozen_transfer) then
+                irecv_c=irecv_c+1
+                call MPI_IRECV(psb(igrid)%w,1,type_recv_r(inc^D), &
+                               ipe_neighbor,itag,icomm,recvrequest_c_sr(irecv_c),ierrmpi)
+              end if
               if(stagger_grid) then
                 irecv_r=irecv_r+1
                 call MPI_IRECV(recvbuffer_r(ibuf_recv_r),sizes_r_recv_total(inc^D), &
@@ -904,11 +989,13 @@ contains
           ipole=neighbor_pole(i^D,igrid)
           if(ipole==0) then
             n_i^D=-i^D;
-            isend_c=isend_c+1
             itag=(3**^ND+4**^ND)*(ineighbor-1)+{(n_i^D+1)*3**(^D-1)+}
-            call MPI_ISEND(psb(igrid)%w,1,type_send_srl(i^D), &
-                           ipe_neighbor,itag,icomm,sendrequest_c_sr(isend_c),ierrmpi)
-            call wait_send_batch(isend_c,flushed_send_c,sendrequest_c_sr,sendstatus_c_sr)
+            if(.not.frozen_transfer) then
+              isend_c=isend_c+1
+              call MPI_ISEND(psb(igrid)%w,1,type_send_srl(i^D), &
+                             ipe_neighbor,itag,icomm,sendrequest_c_sr(isend_c),ierrmpi)
+              call wait_send_batch(isend_c,flushed_send_c,sendrequest_c_sr,sendstatus_c_sr)
+            end if
             if(stagger_grid) then
               ibuf_start=ibuf_send_srl
               do idir=1,ndim
@@ -981,11 +1068,13 @@ contains
           ipole=neighbor_pole(i^D,igrid)
           if(ipole==0) then
             n_inc^D=-2*i^D+ic^D;
-            isend_c=isend_c+1
             itag=(3**^ND+4**^ND)*(ineighbor-1)+3**^ND+{n_inc^D*4**(^D-1)+}
-            call MPI_ISEND(psc(igrid)%w,1,type_send_r(i^D), &
-                           ipe_neighbor,itag,icomm,sendrequest_c_sr(isend_c),ierrmpi)
-            call wait_send_batch(isend_c,flushed_send_c,sendrequest_c_sr,sendstatus_c_sr)
+            if(.not.frozen_transfer) then
+              isend_c=isend_c+1
+              call MPI_ISEND(psc(igrid)%w,1,type_send_r(i^D), &
+                             ipe_neighbor,itag,icomm,sendrequest_c_sr(isend_c),ierrmpi)
+              call wait_send_batch(isend_c,flushed_send_c,sendrequest_c_sr,sendstatus_c_sr)
+            end if
             if(stagger_grid) then 
               ibuf_start=ibuf_send_r
               do idir=1,ndim
@@ -1060,7 +1149,7 @@ contains
             n_i^D=-i^D;
             ixS^L=ixS_srl_^L(i^D);
             ixR^L=ixR_srl_^L(n_i^D);
-            psb(ineighbor)%w(ixR^S,nwhead:nwtail)=&
+            if(.not.frozen_transfer) psb(ineighbor)%w(ixR^S,nwhead:nwtail)=&
                 psb(igrid)%w(ixS^S,nwhead:nwtail)
             if(stagger_grid) then
               do idir=1,ndim
@@ -1105,7 +1194,7 @@ contains
             n_inc^D=-2*i^D+ic^D;
             ixS^L=ixS_r_^L(i^D);
             ixR^L=ixR_r_^L(n_inc^D);
-            psb(ineighbor)%w(ixR^S,nwhead:nwtail)=&
+            if(.not.frozen_transfer) psb(ineighbor)%w(ixR^S,nwhead:nwtail)=&
                 psc(igrid)%w(ixS^S,nwhead:nwtail)
             if(stagger_grid) then
               do idir=1,ndim
@@ -1243,11 +1332,13 @@ contains
 
         ipe_neighbor=neighbor(2,i^D,igrid)
         if (ipe_neighbor/=mype) then
-           irecv_c=irecv_c+1
            inc^D=ic^D+i^D;
            itag=(3**^ND+4**^ND)*(igrid-1)+3**^ND+{inc^D*4**(^D-1)+}
-           call MPI_IRECV(psc(igrid)%w,1,type_recv_p(inc^D), &
-                          ipe_neighbor,itag,icomm,recvrequest_c_p(irecv_c),ierrmpi)  
+           if(.not.frozen_transfer) then
+             irecv_c=irecv_c+1
+             call MPI_IRECV(psc(igrid)%w,1,type_recv_p(inc^D), &
+                            ipe_neighbor,itag,icomm,recvrequest_c_p(irecv_c),ierrmpi)
+           end if
            if(stagger_grid) then
              irecv_p=irecv_p+1
              call MPI_IRECV(recvbuffer_p(ibuf_recv_p),sizes_p_recv_total(inc^D),& 
@@ -1275,11 +1366,13 @@ contains
              if(ipole==0) then
                n_i^D=-i^D;
                n_inc^D=ic^D+n_i^D;
-               isend_c=isend_c+1
                itag=(3**^ND+4**^ND)*(ineighbor-1)+3**^ND+{n_inc^D*4**(^D-1)+}
-               call MPI_ISEND(psb(igrid)%w,1,type_send_p(inc^D), &
-                              ipe_neighbor,itag,icomm,sendrequest_c_p(isend_c),ierrmpi)
-               call wait_send_batch(isend_c,flushed_send_c,sendrequest_c_p,sendstatus_c_p)
+               if(.not.frozen_transfer) then
+                 isend_c=isend_c+1
+                 call MPI_ISEND(psb(igrid)%w,1,type_send_p(inc^D), &
+                                ipe_neighbor,itag,icomm,sendrequest_c_p(isend_c),ierrmpi)
+                 call wait_send_batch(isend_c,flushed_send_c,sendrequest_c_p,sendstatus_c_p)
+               end if
                if(stagger_grid) then 
                  ibuf_start=ibuf_send_p
                  do idir=1,ndim
@@ -1359,7 +1452,7 @@ contains
                n_i^D=-i^D;
                n_inc^D=ic^D+n_i^D;
                ixR^L=ixR_p_^L(n_inc^D);
-               psc(ineighbor)%w(ixR^S,nwhead:nwtail) &
+               if(.not.frozen_transfer) psc(ineighbor)%w(ixR^S,nwhead:nwtail) &
                   =psb(igrid)%w(ixS^S,nwhead:nwtail)
                if(stagger_grid) then
                  do idir=1,ndim
@@ -1398,18 +1491,40 @@ contains
       subroutine gc_prolong(igrid)
         integer, intent(in) :: igrid
 
-        integer :: i^D,idims,iside
+        integer :: i^D,idims,iside, idir, ic^D, inc^D, ixR^L
         logical,dimension(-1:1^D&) :: NeedProlong
+        logical,allocatable :: coarse_faces(:^D&,:)
 
         NeedProlong=.false.
         {do i^DB=-1,1\}
            if (skip_direction([ i^D ])) cycle
            if (neighbor_type(i^D,igrid)==neighbor_coarse) then
-             call bc_prolong(igrid,i^D)
+             if(.not.frozen_transfer) call bc_prolong(igrid,i^D)
              NeedProlong(i^D)=.true.
            end if
         {end do\}
         if(stagger_grid) then
+          if(b1_split_amr.and.any(NeedProlong)) then
+            allocate(coarse_faces(psc(igrid)%ixGs^S,nws))
+            coarse_faces=.false.
+            do idir=1,ndim
+              ixR^L=ixCoM^L;
+              ixRmin^D=ixRmin^D-kr(^D,idir);
+              coarse_faces(ixR^S,idir)=.true.
+            end do
+            ! A child receives one native coarse stencil per compatible
+            ! neighbor direction. Local and MPI copies use the same bounds.
+            ic^D=1+modulo(node(pig^D_,igrid)-1,2);
+            {do i^DB=-1,1\}
+              if (.not.NeedProlong(i^D)) cycle
+              if ({.not.(i^D==0.or.i^D==2*ic^D-3)|.or.}) cycle
+              inc^D=ic^D+i^D;
+              do idir=1,ndim
+                ixR^L=ixR_p_stg_^L(idir,inc^D);
+                coarse_faces(ixR^S,idir)=.true.
+              end do
+            {end do\}
+          end if
           ! Ghost cell prolongation for staggered variables
           ! must be done in a specific order.
           ! First the first neighbours, which have 2 indices=0 in 3D
@@ -1420,7 +1535,7 @@ contains
             select case(idims)
            {case(^D)
               do i^D=-1,1,2
-                if (NeedProlong(i^DD)) call bc_prolong_stg(igrid,i^DD,NeedProlong)
+                if (NeedProlong(i^DD)) call bc_prolong_stg(igrid,i^DD,NeedProlong,coarse_faces)
               end do
             \}
             end select
@@ -1431,25 +1546,25 @@ contains
           i1=0;
           do i2=-1,1,2
             do i3=-1,1,2
-              if (NeedProlong(i^D)) call bc_prolong_stg(igrid,i^D,NeedProlong)
+              if (NeedProlong(i^D)) call bc_prolong_stg(igrid,i^D,NeedProlong,coarse_faces)
             end do
           end do
           i2=0;
           do i3=-1,1,2
             do i1=-1,1,2
-              if (NeedProlong(i^D)) call bc_prolong_stg(igrid,i^D,NeedProlong)
+              if (NeedProlong(i^D)) call bc_prolong_stg(igrid,i^D,NeedProlong,coarse_faces)
             end do
           end do
           i3=0;
           do i1=-1,1,2
             do i2=-1,1,2
-              if (NeedProlong(i^D)) call bc_prolong_stg(igrid,i^D,NeedProlong)
+              if (NeedProlong(i^D)) call bc_prolong_stg(igrid,i^D,NeedProlong,coarse_faces)
             end do
           end do
           }
           ! Finally, the corners, that have no index=0
          {do i^D=-1,1,2\}
-            if (NeedProlong(i^D)) call bc_prolong_stg(igrid,i^D,NeedProlong)
+            if (NeedProlong(i^D)) call bc_prolong_stg(igrid,i^D,NeedProlong,coarse_faces)
          {end do\}
         end if
       end subroutine gc_prolong
@@ -1506,7 +1621,7 @@ contains
 
         double precision :: dxFi^D, dxCo^D, xFimin^D, xComin^D, invdxCo^D
         integer :: i^D,igrid
-        integer :: ixFi^L,ixCo^L,ii^D, idims,iside,ixB^L
+        integer :: ixFi^L,ixCo^L,ii^D, idims,iside,ixB^L,radial
 
         ixFi^L=ixR_srl_^L(i^D);
         dxFi^D=rnode(rpdx^D_,igrid);
@@ -1550,6 +1665,19 @@ contains
                .or.( {(iside==2.and.idims==^D.and.ixComax^D>ixCoGmax^D-nghostcells)|.or. })) then
                 {ixBmin^D=merge(ixCoGmin^D,ixComin^D,idims==^D);}
                 {ixBmax^D=merge(ixCoGmax^D,ixComax^D,idims==^D);}
+                {^IFTHREED
+                if(b1_split_amr.and.idims==1.and.iside==1.and.any(typeboundary(:,1)==bc_special)) then
+                  ! A coarse ghost representative carries the physical
+                  ! total state and has no frozen-cell storage. Supply a
+                  ! temporary radial continuation for the interpolation;
+                  ! the fine wall callbacks run on the actual leaf later.
+                  do radial=ixCoGmin1,ixCoMmin1-1
+                    psc(igrid)%w(radial,ixBmin2:ixBmax2,ixBmin3:ixBmax3,:)= &
+                      psc(igrid)%w(ixCoMmin1,ixBmin2:ixBmax2,ixBmin3:ixBmax3,:)
+                  end do
+                  cycle
+                end if
+                }
                 call bc_phys(iside,idims,time,0.d0,psc(igrid),ixCoG^L,ixB^L)
               end if
             end do
@@ -1576,12 +1704,13 @@ contains
 
       end subroutine bc_prolong
 
-      subroutine bc_prolong_stg(igrid,i^D,NeedProlong)
+      subroutine bc_prolong_stg(igrid,i^D,NeedProlong,coarse_faces)
         use mod_amr_fct
         double precision           :: dxFi^D,dxCo^D,xFimin^D,xComin^D,invdxCo^D
         integer                    :: igrid,i^D
         integer                    :: ixFi^L,ixCo^L
         logical,dimension(-1:1^D&) :: NeedProlong
+        logical,allocatable,intent(in) :: coarse_faces(:^D&,:)
         logical                    :: fine_^Lin
         ! Check what is already at the desired level
         fine_^Lin=.false.;
@@ -1605,11 +1734,12 @@ contains
         ixComin^D=int((xFimin^D+(dble(ixFimin^D)-half)*dxFi^D-xComin^D)*invdxCo^D)+1-1;
         ixComax^D=int((xFimin^D+(dble(ixFimax^D)-half)*dxFi^D-xComin^D)*invdxCo^D)+1+1;
 
-        if(prolongprimitive) call phys_to_primitive(ixG^LL,ixFi^L,psb(igrid)%w,psb(igrid)%x)
+        if(prolongprimitive.and..not.frozen_transfer) call phys_to_primitive(ixG^LL,ixFi^L,psb(igrid)%w,psb(igrid)%x)
 
-        call prolong_2nd_stg(psc(igrid),psb(igrid),ixCo^L,ixFi^L,dxCo^D,xComin^D,dxFi^D,xFimin^D,.true.,fine_^Lin)
+        call prolong_2nd_stg(psc(igrid),psb(igrid),ixCo^L,ixFi^L,dxCo^D,xComin^D,dxFi^D,xFimin^D,.true.,fine_^Lin, &
+          faces_only=frozen_transfer,valid_coarse_faces=coarse_faces)
 
-        if(prolongprimitive) call phys_to_conserved(ixG^LL,ixFi^L,psb(igrid)%w,psb(igrid)%x)
+        if(prolongprimitive.and..not.frozen_transfer) call phys_to_conserved(ixG^LL,ixFi^L,psb(igrid)%w,psb(igrid)%x)
 
         ! The current region has already been refined, so it does not need to be prolonged again
         NeedProlong(i^D)=.false. 
@@ -1890,6 +2020,6 @@ contains
       
       end subroutine pole_buffer
 
-  end subroutine getbc
+  end subroutine getbc_native
 
 end module mod_ghostcells_update

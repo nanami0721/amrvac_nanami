@@ -17,6 +17,8 @@ module mod_yinyang
     phys_ct_sync_center,phys_get_ct_edges,phys_apply_ct_edges
   use mod_comm_lib, only: mpistop
   use mod_forest, only: particle_mesh_epoch
+  use mod_yinyang_ct_coupling, only: yy_ct_covariant_cuts, yy_ct_covariant_weights, yy_ct_covariant_point
+  use mod_yinyang_staggered, only: yy_staggered_scalar_requests
   implicit none
   private
   ! Input defaults are resolved in read_par_files before Yin-Yang validation.
@@ -53,6 +55,11 @@ module mod_yinyang
     end subroutine
   end interface
   procedure(case_wall_update),pointer,public :: yy_case_wall_faces=>null(),yy_case_wall_fluid=>null()
+  ! AMR wall callbacks operate on the temporary physical total fields.
+  ! Faces run before radial normal closure, fluid runs after cell centering.
+  ! The refinement callback supplies the active lower radial child face.
+  procedure(case_wall_update),pointer,public :: yy_case_amr_wall_faces=>null(),yy_case_amr_wall_fluid=>null()
+  procedure(case_wall_update),pointer,public :: yy_case_amr_wall_refine=>null()
   logical,save :: special_inner_ct=.false.
   public :: yy_runtime_ct_edges, yy_runtime_ct_ghosts, yy_ct_radial_cells
   type yy_runtime_ct_plan
@@ -67,6 +74,10 @@ module mod_yinyang
   public :: yy_ct_balance, yy_ct_virtual_face_sources
   type(leaf_directory),save :: ct_directory
   integer(kind=8),save :: ct_directory_epoch=-1_8
+  type ct_covariant_sample
+    integer :: peer, request(5)
+    double precision :: weight
+  end type
   integer,save :: ct_build_level,ct_uniform_level(0:1)
   }
   integer(kind=8) :: epoch=-1_8
@@ -216,13 +227,23 @@ contains
               idx=origin+[i,j,k]
               if(.not.ct_seam_edge(idx,c,nn)) cycle
               if(special_inner_ct.and.c/=1.and.idx(1)==-1) cycle
-              call check_target(yy_edge_location,c,idx)
+              if(yy_ct_covariant_seam_emf) then
+                call ct_walk_covariant(dir,l,idx,c,angular,check_edge_leaf)
+              else
+                call check_target(yy_edge_location,c,idx)
+              end if
             end do
           end do
         end do
       end do
     end do
   contains
+    subroutine check_edge_leaf(leaf,coords,index,c,weight)
+      integer,intent(in) :: leaf,coords(3),index(3),c
+      double precision,intent(in) :: weight
+      call check_level_pair(dir,n,leaf,want)
+    end subroutine
+
     subroutine check_target(family,c,receiver)
       integer,intent(in) :: family,c,receiver(3)
       integer :: component,ncomponents,base(3),idx(3),lower(3),upper(3),a,b,h
@@ -373,10 +394,11 @@ contains
 
   ! A native edge can have up to four same-level copies. Pick the lower
   ! geometric owner among the actual leaves even at a mixed-level junction.
-  subroutine ct_same_level_entity(level,patch,bn,idx,c,edge,coords,leaf)
+  subroutine ct_same_level_entity(level,patch,bn,idx,c,edge,coords,leaf,directory)
     integer,intent(in) :: level,patch,bn(3),idx(3),c
     logical,intent(in) :: edge
     integer,intent(out) :: coords(3),leaf
+    type(leaf_directory),optional,intent(in) :: directory
     integer :: upper(3),lower(3),i,j,k
     logical :: shared_axis(3)
     lower=max(0,idx/bn)
@@ -390,12 +412,160 @@ contains
       do j=lower(2),upper(2)
         do i=lower(1),upper(1)
           coords=[i,j,k]
-          leaf=find_leaf(ct_directory,level,coords+1,patch)
+          if(present(directory)) then
+            leaf=find_leaf(directory,level,coords+1,patch)
+          else
+            leaf=find_leaf(ct_directory,level,coords+1,patch)
+          end if
           if(leaf/=0) return
         end do
       end do
     end do
     coords=lower
+  end subroutine
+
+  ! Parameterize the true receiving edge, partition it at donor lattice lines
+  ! and locate the actual leaf on each open segment. The finest lattice is
+  ! used only for local index arithmetic. A coarse cell is integrated in its
+  ! physical metric, in particular at radial planes between stretched faces.
+  subroutine ct_walk_covariant(dir,level,index,c,angular,accept)
+    type(leaf_directory),intent(in) :: dir
+    integer,intent(in) :: level,index(3),c
+    double precision,intent(in) :: angular(2,2)
+    interface
+      subroutine accept(leaf,coords,index,c,weight)
+        integer,intent(in) :: leaf,coords(3),index(3),c
+        double precision,intent(in) :: weight
+      end subroutine
+    end interface
+    double precision,allocatable :: cut(:)
+    double precision :: point(3),sample(3),tangent(3),dangle(2),lo(3),hi(3),w(4,3),q(2)
+    integer :: finest,patch,nn(3),bn(3),n,s,leaf,ld,cell(3),site(3),d,h,t1,t2,scale
+    integer :: a,b,mid,segment,coords(3),owners(2),child(3,2),child_coords(3,2),level_cells(3)
+    double precision :: radius,tol
+    finest=dir%deepest
+    patch=1-yy_patch
+    bn=[block_nx1,block_nx2,block_nx3]
+    nn=int(domain_cells(finest))
+    level_cells=int(domain_cells(level))
+    dangle=(angular(:,2)-angular(:,1))/level_cells(2:3)
+    point(2:3)=angular(:,1)+(index(2:3)+1)*dangle
+    point(1)=radial_edge(level,int(index(1)+1,int64))
+    if(c==1) then
+      scale=2**(finest-level)
+      allocate(cut(0:scale))
+      do s=0,scale
+        cut(s)=radial_edge(finest,int(index(1),int64)*scale+s)
+      end do
+    else
+      radius=point(c)
+      call yy_ct_covariant_cuts(MPI_COMM_WORLD,point(2:3),c-1,radius-dangle(c-1),radius,nn(2:3),angular,cut)
+    end if
+    do s=lbound(cut,1),ubound(cut,1)-1
+      call yy_ct_covariant_point(c,point,0.5d0*(cut(s)+cut(s+1)),sample,tangent)
+      q=(sample(2:3)-angular(:,1))*nn(2:3)/(angular(:,2)-angular(:,1))
+      if(any(q< -1.d-8).or.any(q>nn(2:3)+1.d-8)) call mpistop('adaptive covariant arc outside donor patch')
+      ! A chart vertex can belong to two cells. Pick the lower trace with
+      ! the same tie rule for a coarse receiving edge and all its children.
+      where(abs(q-anint(q))<=1.d-10) q=anint(q)
+      cell(2:3)=max(0,min(ceiling(q)-1,nn(2:3)-1))
+      tol=32*epsilon(1.d0)*max(1.d0,abs(sample(1)))
+      a=0;b=nn(1)
+      do while(b-a>1)
+        mid=a+(b-a)/2
+        if(sample(1)>radial_edge(finest,int(mid,int64))+tol) then
+          a=mid
+        else
+          b=mid
+        end if
+      end do
+      cell(1)=a
+      leaf=covering_leaf(dir,finest,int(cell,int64),patch)
+      ld=dir%leaf(key_level,leaf)
+      cell=cell/2**(finest-ld)
+      lo(1)=radial_edge(ld,int(cell(1),int64))
+      hi(1)=radial_edge(ld,int(cell(1)+1,int64))
+      level_cells=int(domain_cells(ld))
+      lo(2:3)=angular(:,1)+cell(2:3)*(angular(:,2)-angular(:,1))/level_cells(2:3)
+      hi(2:3)=angular(:,1)+(cell(2:3)+1)*(angular(:,2)-angular(:,1))/level_cells(2:3)
+      call yy_ct_covariant_weights(MPI_COMM_WORLD,c,point,cut(s),cut(s+1),lo,hi,w)
+      do d=1,3
+        t1=mod(d,3)+1;t2=mod(d+1,3)+1
+        do h=0,3
+          if(w(h+1,d)==0.d0) cycle
+          site=cell-1;site(d)=cell(d)
+          site(t1)=site(t1)+mod(h,2);site(t2)=site(t2)+h/2
+          owners=0
+          if(ld<finest) then
+            do segment=1,2
+              child(:,segment)=2*site+1
+              child(d,segment)=2*site(d)+segment-1
+              call ct_same_level_entity(ld+1,patch,bn,child(:,segment),d,.true.,child_coords(:,segment), &
+                owners(segment),dir)
+            end do
+          end if
+          ! The native CT reflux authority on a coincident coarse edge is
+          ! the oriented sum of the two fine line integrals.
+          if(all(owners/=0)) then
+            do segment=1,2
+              call accept(owners(segment),child_coords(:,segment),child(:,segment),d,w(h+1,d))
+            end do
+          else
+            call ct_same_level_entity(ld,patch,bn,site,d,.true.,coords,n,dir)
+            if(n==0) call mpistop('adaptive covariant cell has no native edge owner')
+            call accept(n,coords,site,d,w(h+1,d))
+          end if
+        end do
+      end do
+    end do
+  end subroutine
+
+  subroutine ct_build_covariant_amr(plan,level,bn,angular,indices,directions)
+    type(yy_ct_stage_plan),intent(inout) :: plan
+    integer,intent(in) :: level,bn(3),indices(:,:),directions(:)
+    double precision,intent(in) :: angular(2,2)
+    type(ct_covariant_sample),allocatable :: buffer(:),grown(:)
+    integer,allocatable :: ends(:),peer(:),request(:,:)
+    double precision,allocatable :: w(:)
+    integer :: n,count,nt
+    nt=size(directions)
+    allocate(buffer(max(32,8*nt)),ends(0:nt),plan%donor_level_range(2,nt))
+    allocate(plan%edge%covered(nt))
+    plan%edge%covered=.true.;plan%edge%covariant=.true.
+    count=0;ends(0)=0
+    do n=1,nt
+      plan%donor_level_range(:,n)=[huge(1),0]
+      call ct_walk_covariant(ct_directory,level,indices(:,n)-1,directions(n),angular,record)
+      ends(n)=count
+      if(ends(n)==ends(n-1)) call mpistop('empty adaptive covariant edge stencil')
+    end do
+    allocate(peer(count),request(5,count),w(count))
+    do n=1,count
+      peer(n)=buffer(n)%peer
+      request(:,n)=buffer(n)%request
+      w(n)=buffer(n)%weight
+    end do
+    deallocate(buffer)
+    call yy_staggered_scalar_requests(plan%edge%samples,MPI_COMM_WORLD,ends,peer,request,w)
+  contains
+    subroutine record(leaf,coords,index,c,weight)
+      integer,intent(in) :: leaf,coords(3),index(3),c
+      double precision,intent(in) :: weight
+      integer :: ld
+      ld=ct_directory%leaf(key_level,leaf)
+      if(abs(level-ld)>1) call mpistop('adaptive covariant edge exceeds the one-level stencil bound')
+      if(count==size(buffer)) then
+        allocate(grown(2*count))
+        grown(:count)=buffer
+        call move_alloc(grown,buffer)
+      end if
+      count=count+1
+      buffer(count)%peer=ct_directory%leaf(key_rank,leaf)+1
+      buffer(count)%request=[ct_directory%leaf(key_grid,leaf),index-coords*bn,c]
+      buffer(count)%weight=weight
+      plan%donor_level_range(1,n)=min(plan%donor_level_range(1,n),ld)
+      plan%donor_level_range(2,n)=max(plan%donor_level_range(2,n),ld)
+    end subroutine
   end subroutine
 
   subroutine yy_ct_donor_sources(family,c,idx,ranks,requests,weights,levels,n)
@@ -632,14 +802,11 @@ contains
     double precision,allocatable :: radial(:),centers(:,:),widths(:)
     double precision :: angular(2,2),offset(3)
     if(size(receivers,1)/=5) call mpistop('CT edge receiver shape must be (5,n)')
+    if(present(level)) then
+      if(level<1.or.level>refine_max_level) call mpistop('invalid CT edge receiver level')
+    end if
     covariant_map=.false.
     if(present(covariant)) covariant_map=covariant
-    if(covariant_map) then
-      if(refine_max_level/=1) call mpistop('covariant edge transfer requires a fixed Yin-Yang grid')
-      if(present(level)) then
-        if(level/=1) call mpistop('covariant edge transfer only supports level one')
-      end if
-    end if
     call yy_staggered_mesh(s,bn,nn,radial,angular,directory,level)
     allocate(centers(3,size(receivers,2)),widths(size(receivers,2)))
     if(covariant_map) allocate(indices(3,size(receivers,2)))
@@ -658,16 +825,22 @@ contains
     midpoint=.true.;if(present(native_midpoint))midpoint=native_midpoint
     if(refine_max_level>1) then
       call yy_ct_prepare_directory(level)
-      call yy_ct_edge_build(plan%edge,MPI_COMM_WORLD,yy_patch,bn,nn,radial,angular,directory, &
-        centers,widths,receivers(5,:),radial_extrapolate,native_midpoint=midpoint,sources=yy_ct_donor_sources)
-      if(midpoint) then
-        plan%donor_level_range=plan%edge%samples%donor_level_range
+      if(covariant_map) then
+        call ct_build_covariant_amr(plan,level,bn,angular,indices,receivers(5,:))
       else
-        allocate(plan%donor_level_range(2,size(receivers,2)))
-        do n=1,size(receivers,2)
-          plan%donor_level_range(:,n)=[minval(plan%edge%samples%donor_level_range(1,2*n-1:2*n)), &
-            maxval(plan%edge%samples%donor_level_range(2,2*n-1:2*n))]
-        end do
+        call yy_ct_edge_build(plan%edge,MPI_COMM_WORLD,yy_patch,bn,nn,radial,angular,directory, &
+          centers,widths,receivers(5,:),radial_extrapolate,native_midpoint=midpoint,sources=yy_ct_donor_sources)
+      end if
+      if(.not.covariant_map) then
+        if(midpoint) then
+          plan%donor_level_range=plan%edge%samples%donor_level_range
+        else
+          allocate(plan%donor_level_range(2,size(receivers,2)))
+          do n=1,size(receivers,2)
+            plan%donor_level_range(:,n)=[minval(plan%edge%samples%donor_level_range(1,2*n-1:2*n)), &
+              maxval(plan%edge%samples%donor_level_range(2,2*n-1:2*n))]
+          end do
+        end if
       end if
     else
       call yy_ct_edge_build(plan%edge,MPI_COMM_WORLD,yy_patch,bn,nn,radial,angular,directory, &
@@ -685,7 +858,8 @@ contains
       if(covariant_map) then
         g=plan%edge%samples%request(1,n)
         gi=([node(pig1_,g),node(pig2_,g),node(pig3_,g)]-1)*bn+idx-[ixMlo1,ixMlo2,ixMlo3]
-        if(ct_seam_edge(gi,c,nn)) call mpistop('covariant donor edge also lies on an angular seam')
+        if(ct_seam_edge(gi,c,int(domain_cells(node(plevel_,g))))) &
+          call mpistop('covariant donor edge also lies on an angular seam')
       end if
     end do
     plan%receivers=receivers
@@ -1083,11 +1257,15 @@ contains
   ! Explicit radial face policy: constant tangential B,
   ! zero finite-volume divergence in radial ghost cells. Boundary Br is anchored.
   ! This is not a characteristic outflow or a line-tied velocity boundary.
-  subroutine yy_ct_radial_faces(s)
+  subroutine yy_ct_radial_faces(s,frozen_only)
     type(state),intent(inout) :: s(max_blocks)
+    logical,optional,intent(in) :: frozen_only
     {^IFTHREED
     integer :: n,g,side,anchor,first,last,stride,i,j,k,c,jlo,klo
     double precision :: transverse
+    logical :: physical_wall
+    physical_wall=.true.
+    if(present(frozen_only)) physical_wall=.not.frozen_only
     if(.not.yinyang_enabled.or.lb_automatic) call mpistop('invalid Yin-Yang CT radial layout')
     do n=1,igridstail
       g=igrids(n)
@@ -1109,13 +1287,19 @@ contains
               do i=first,last,stride
                 s(g)%ws(i,j,k,c)=s(g)%ws(anchor,j,k,c)
                 ! Hold the total transverse field through the physical radial halos.
-                if(B0field) s(g)%ws(i,j,k,c)=s(g)%ws(i,j,k,c) &
+                if(B0field.and..not.b1_split_amr) s(g)%ws(i,j,k,c)=s(g)%ws(i,j,k,c) &
                   +yy_background_tangent(s(g),anchor,j,k,c)-yy_background_tangent(s(g),i,j,k,c)
               end do
             end do
           end do
         end do
-        if(side==1.and.associated(yy_case_wall_faces))call yy_case_wall_faces(s(g))
+        if(side==1.and.physical_wall) then
+          if(b1_split_amr) then
+            if(associated(yy_case_amr_wall_faces)) call yy_case_amr_wall_faces(s(g))
+          else
+            if(associated(yy_case_wall_faces)) call yy_case_wall_faces(s(g))
+          end if
+        end if
         do k=ixGlo3,ixGhi3
           do j=ixGlo2,ixGhi2
             do i=first,last,stride
@@ -1305,9 +1489,9 @@ contains
     end do
   end subroutine
 
-  subroutine yy_runtime_ct_ghosts(s,sibling_faces_filled)
+  subroutine yy_runtime_ct_ghosts(s,sibling_faces_filled,faces_only)
     type(state),intent(inout) :: s(max_blocks)
-    logical,optional,intent(in) :: sibling_faces_filled
+    logical,optional,intent(in) :: sibling_faces_filled,faces_only
     integer :: l,n,g
     logical :: sync_interior
     sync_interior=.true.
@@ -1322,12 +1506,21 @@ contains
       call yy_fill_ct_ghosts(runtime_ct(l)%ghosts,s,.true.,level=l)
       call yy_sync_ct_faces(runtime_ct(l)%patch,s,.true.)
     end do
-    call yy_ct_radial_faces(s)
+    call yy_ct_radial_faces(s,frozen_only=faces_only)
+    if(present(faces_only)) then
+      if(faces_only) return
+    end if
     call yy_sync_ct_state(s,phys_ct_sync_center)
-    if(associated(yy_case_wall_fluid))then
+    if(b1_split_amr) then
+      if(.not.associated(yy_case_amr_wall_fluid)) return
       do n=1,igridstail
         g=igrids(n)
-        if(node(pig1_,g)==1)call yy_case_wall_fluid(s(g))
+        if(node(pig1_,g)==1) call yy_case_amr_wall_fluid(s(g))
+      end do
+    else if(associated(yy_case_wall_fluid)) then
+      do n=1,igridstail
+        g=igrids(n)
+        if(node(pig1_,g)==1) call yy_case_wall_fluid(s(g))
       end do
     end if
   end subroutine
@@ -1336,6 +1529,7 @@ contains
   ! radial B/energy is recomputed only after all face and angular data are ready.
   subroutine yy_ct_radial_cells(s,time,qdt)
     use mod_usr_methods, only: usr_special_bc,usr_prepare_boundary
+    use mod_b0, only: b1_add_background,b1_remove_background
     double precision,intent(in) :: time,qdt
     type(state),target,intent(inout) :: s(max_blocks)
     {^IFTHREED
@@ -1357,7 +1551,9 @@ contains
           block=>s(g)
           ^D&dxlevel(^D)=rnode(rpdx^D_,g);
           ixO^L=ixG^LL;ixOmax1=hi
+          if(b1_split_amr) call b1_remove_background(ixG^LL,ixO^L,s(g)%w,s(g)%B01)
           call usr_special_bc(qdt,time,ixG^LL,ixO^L,1,s(g)%w,s(g)%x)
+          if(b1_split_amr) call b1_add_background(ixG^LL,ixO^L,s(g)%w,s(g)%B01)
         end if
       end do
     end do
@@ -1573,8 +1769,6 @@ contains
   subroutine yy_validate()
     use mod_usr_methods, only: usr_special_bc,usr_set_electric_field,usr_set_ct_potential_B0,usr_set_J0
     integer :: iw
-    if(yy_ct_covariant_seam_emf.and.refine_max_level/=1) &
-      call mpistop('covariant seam EMF requires fixed-grid Yin-Yang CT')
     if(.not.yinyang_enabled) return
     {^IFTHREED
     if(yy_ct_experimental) then
@@ -1592,6 +1786,14 @@ contains
           if(typeboundary(iw,1)/=bc_cont) call mpistop('YY CT requires continuous inner magnetic boundaries')
         end if
       end do
+      if(b1_split_amr) then
+        if(associated(yy_case_wall_faces).or.associated(yy_case_wall_fluid)) &
+          call mpistop('Yin-Yang B1 AMR wall hooks must accept physical total fields')
+        if(special_inner_ct.and..not.associated(yy_case_amr_wall_fluid)) &
+          call mpistop('Yin-Yang B1 AMR special wall needs a final physical fluid callback')
+        if(.not.special_inner_ct.and.(associated(yy_case_amr_wall_faces).or.associated(yy_case_amr_wall_fluid).or. &
+          associated(yy_case_amr_wall_refine))) call mpistop('Yin-Yang B1 AMR wall hooks require a special inner wall')
+      end if
       if(special_inner_ct.and.(.not.associated(usr_special_bc).or..not.associated(usr_set_electric_field))) &
         call mpistop('YY CT special inner boundary requires fluid and electric field callbacks')
     end if
@@ -1611,7 +1813,8 @@ contains
     end if
     if(use_particles.or.use_multigrid) call mpistop('yinyang v1: particles and multigrid are unsupported')
     if(B0field) then
-      if((.not.yy_ct_experimental.and..not.mhd_b1_split).or.refine_max_level/=1) &
+      if((.not.yy_ct_experimental.and..not.mhd_b1_split).or. &
+         (refine_max_level/=1.and..not.b1_split_amr)) &
         call mpistop('Potential background requires fixed-grid Yin-Yang CT')
       if(yy_ct_experimental.and..not.b1_split_zero_potential.and. &
          (.not.associated(usr_set_ct_potential_B0).or..not.associated(usr_set_J0))) &

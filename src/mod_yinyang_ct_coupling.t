@@ -9,6 +9,7 @@ module mod_yinyang_ct_coupling
   private
   public :: yy_ct_edge_plan, yy_ct_edge_build, yy_ct_edge_exchange, yy_ct_edge_clear
   public :: yy_ct_edge_quadrature, yy_ct_close_ghosts
+  public :: yy_ct_covariant_cuts, yy_ct_covariant_weights, yy_ct_covariant_point
   public :: yy_ct_face_plan, yy_ct_face_build, yy_ct_face_exchange
   type yy_ct_face_plan
     type(yy_staggered_table) :: radial, tangent
@@ -22,6 +23,12 @@ module mod_yinyang_ct_coupling
     double precision,allocatable :: line_weights(:,:,:), donor_length(:), scaled(:), vectors(:,:)
     logical,allocatable :: covered(:)
   end type
+    double precision,parameter :: nodes(8)=[-.9602898564975363d0,-.7966664774136267d0, &
+      -.5255324099163290d0,-.1834346424956498d0,.1834346424956498d0,.5255324099163290d0, &
+       .7966664774136267d0,.9602898564975363d0]
+    double precision,parameter :: gauss(8)=[.1012285362903763d0,.2223810344533745d0, &
+       .3137066458778873d0,.3626837833783620d0,.3626837833783620d0,.3137066458778873d0, &
+       .2223810344533745d0,.1012285362903763d0]
 contains
   ! Br is patch-invariant as a scalar; tangential components require rotation.
   ! This split permits radial wall faces without borrowing physical ghost data.
@@ -278,12 +285,6 @@ contains
     double precision,intent(in) :: angular(2,2)
     integer,allocatable,intent(out) :: sites(:,:)
     double precision,allocatable,intent(out) :: weights(:)
-    double precision,parameter :: nodes(8)=[-.9602898564975363d0,-.7966664774136267d0, &
-      -.5255324099163290d0,-.1834346424956498d0,.1834346424956498d0,.5255324099163290d0, &
-       .7966664774136267d0,.9602898564975363d0]
-    double precision,parameter :: gauss(8)=[.1012285362903763d0,.2223810344533745d0, &
-       .3137066458778873d0,.3626837833783620d0,.3626837833783620d0,.3137066458778873d0, &
-       .2223810344533745d0,.1012285362903763d0]
     double precision,parameter :: tie=1.d-12
     double precision :: dx(2),location(2),angles(2),sph(2),deriv(2),fraction(2),left,right,fixed
     double precision :: start,finish,center,halfwidth,target,sf,cf,potential(2),work(4),value
@@ -362,6 +363,104 @@ contains
       sites(:,offset+3)=[b(1),b(2)+1,3]
       sites(:,offset+4)=[b(1)+1,b(2)+1,3]
       weights(offset+1:offset+4)=work
+    end do
+  end subroutine
+
+  ! Exact arc crossings on a uniform angular lattice. The spherical arc
+  ! length bounds its theta range, and the donor chart excludes either pole.
+  ! Restrict candidate grid lines to this local neighborhood.
+  subroutine yy_ct_covariant_cuts(comm,angles,d,left,right,nn,angular,cuts)
+    integer,intent(in) :: comm,d,nn(2)
+    double precision,intent(in) :: angles(2),left,right,angular(2,2)
+    double precision,allocatable,intent(out) :: cuts(:)
+    double precision :: dx(2),at(2),sph(2),deriv(2),span(2),fixed
+    double precision :: target,sf,cf,roots(2),value
+    double precision,allocatable :: work(:)
+    integer :: low(2),high(2),axis,i,j,n,m,last,count
+    dx=(angular(:,2)-angular(:,1))/nn
+    at=angles
+    at(d)=0.5d0*(left+right)
+    fixed=angles(3-d)
+    call covariant_map(at,d,sph,deriv)
+    span(1)=0.5d0*(right-left)
+    span(2)=span(1)/minval(sin(angular(1,:)))
+    low=max(1,floor((sph-span-angular(:,1))/dx))
+    high=min(nn-1,ceiling((sph+span-angular(:,1))/dx))
+    allocate(work(2+2*sum(max(0,high-low+1))))
+    work(1:2)=[left,right];count=2
+    do axis=1,2
+      do i=low(axis),high(axis)
+        target=angular(axis,1)+i*dx(axis)
+        if(axis==1) then
+          call covariant_roots(0.d0,sin(fixed),-cos(target),left,right,roots,m)
+        else
+          sf=sin(target);cf=cos(target)
+          if(d==1) then
+            call covariant_roots(-cf,-cos(fixed)*sf,0.d0,left,right,roots,m)
+          else
+            call covariant_roots(-sin(fixed)*sf,0.d0,-cos(fixed)*cf,left,right,roots,m)
+          end if
+        end if
+        do j=1,m
+          at(d)=roots(j)
+          call covariant_map(at,d,sph,deriv)
+          if(abs(sph(axis)-target)>1.d-10) cycle
+          count=count+1;work(count)=roots(j)
+        end do
+      end do
+    end do
+    do n=2,count
+      value=work(n);m=n-1
+      do while(m>=1)
+        if(work(m)<=value) exit
+        work(m+1)=work(m);m=m-1
+      end do
+      work(m+1)=value
+    end do
+    last=1
+    do n=2,count-1
+      if(work(n)-work(last)<=1.d-12.or.right-work(n)<=1.d-12) cycle
+      last=last+1;work(last)=work(n)
+    end do
+    if(right<=left) call edge_error(comm,'invalid receiving covariant arc')
+    cuts=[work(:last),right]
+  end subroutine
+
+  pure subroutine yy_ct_covariant_point(c,point,t,donor,tangent)
+    integer,intent(in) :: c
+    double precision,intent(in) :: point(3),t
+    double precision,intent(out) :: donor(3),tangent(3)
+    double precision :: at(3)
+    at=point;at(c)=t
+    call covariant_map(at(2:3),c-1,donor(2:3),tangent(2:3))
+    donor(1)=at(1)
+    tangent(1)=merge(1.d0,0.d0,c==1)
+  end subroutine
+
+  ! One oriented receiving segment inside one actual donor cell. Eight
+  ! tensor-product weights per donor direction are unnecessary: each
+  ! component has four incident edges, one per pair of transverse sides.
+  subroutine yy_ct_covariant_weights(comm,c,point,left,right,lo,hi,w)
+    integer,intent(in) :: comm,c
+    double precision,intent(in) :: point(3),left,right,lo(3),hi(3)
+    double precision,intent(out) :: w(4,3)
+    double precision :: xyz(3),vel(3),q(3),factor(3),mid,halfwidth
+    integer :: n,d,a,b,h,t1,t2
+    w=0.d0;mid=0.5d0*(left+right);halfwidth=0.5d0*(right-left)
+    do n=1,size(nodes)
+      call yy_ct_covariant_point(c,point,mid+halfwidth*nodes(n),xyz,vel)
+      q=(xyz-lo)/(hi-lo)
+      if(any(q< -1.d-8).or.any(q>1.d0+1.d-8)) call edge_error(comm,'unresolved adaptive covariant edge crossing')
+      q=max(0.d0,min(1.d0,q))
+      factor=halfwidth*gauss(n)*vel/(hi-lo)
+      do d=1,3
+        if(factor(d)==0.d0) cycle
+        t1=mod(d,3)+1;t2=mod(d+1,3)+1
+        do h=0,3
+          a=mod(h,2);b=h/2
+          w(h+1,d)=w(h+1,d)+factor(d)*merge(q(t1),1.d0-q(t1),a==1)*merge(q(t2),1.d0-q(t2),b==1)
+        end do
+      end do
     end do
   end subroutine
 

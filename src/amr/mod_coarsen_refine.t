@@ -31,6 +31,7 @@ contains
     use mod_functions_forest, only: coarsen_tree_leaf,refine_tree_leaf
     use mod_selectgrids, only: selectgrids
     use mod_refine, only: refine_grids
+    use mod_b0, only: b1_rebuild_from_faces, b1_remove_background
     use mod_yinyang, only: yy_invalidate_after_regrid
     {^IFTHREED
     use mod_yinyang, only: yy_ct_balance
@@ -42,10 +43,10 @@ contains
 
     integer :: iigrid, igrid, ipe, igridCo, ipeCo, level, ic^D
     integer, dimension(2^D&) :: igridFi, ipeFi
-    integer :: n_coarsen, n_refine, n_deferred
+    integer :: n_coarsen, n_refine, n_deferred, nface_send, nface_recv, capacity
     type(tree_node_ptr) :: tree, sibling
     logical             :: active, changed
-    logical,allocatable :: deferred(:,:)
+    logical,allocatable :: deferred(:,:),coarsened_local(:)
 
     if(yinyang_enabled.and.refine_max_level>1) then
       allocate(deferred(max_blocks,0:npe-1))
@@ -90,12 +91,16 @@ contains
     sendrequest=MPI_REQUEST_NULL
 
     if(stagger_grid) then
-      allocate(recvstatus_stg(MPI_STATUS_SIZE,max_blocks*^ND),recvrequest_stg(max_blocks*^ND), &
-             sendstatus_stg(MPI_STATUS_SIZE,max_blocks*^ND),sendrequest_stg(max_blocks*^ND))
+      capacity=max_blocks*^ND*merge(2,1,b1_split_amr)
+      allocate(recvstatus_stg(MPI_STATUS_SIZE,capacity),recvrequest_stg(capacity), &
+             sendstatus_stg(MPI_STATUS_SIZE,capacity),sendrequest_stg(capacity))
       recvrequest_stg=MPI_REQUEST_NULL
       sendrequest_stg=MPI_REQUEST_NULL
     end if
 
+    if(b1_split_amr) allocate(coarsened_local(max_blocks),source=.false.)
+    nface_send=0
+    nface_recv=0
     do ipe=0,npe-1
        do igrid=1,max_blocks
           if (coarsen(igrid,ipe)) then
@@ -113,7 +118,8 @@ contains
 
              call coarsen_tree_leaf(igridCo,ipeCo,igridFi,ipeFi,active)
 
-             call coarsen_grid_siblings(igridCo,ipeCo,igridFi,ipeFi,active)
+             call coarsen_grid_siblings(igridCo,ipeCo,igridFi,ipeFi,active,nface_send,nface_recv)
+             if(b1_split_amr.and.ipeCo==mype.and.active) coarsened_local(igridCo)=.true.
 
              ! local coarsening done
              {do ic^DB=1,2\}
@@ -128,15 +134,23 @@ contains
 
     if (irecv>0) then
       call MPI_WAITALL(irecv,recvrequest,recvstatus,ierrmpi)
-      if(stagger_grid) call MPI_WAITALL(irecv,recvrequest_stg,recvstatus_stg,ierrmpi)
     end if
-    if (isend>0) then
-      call MPI_WAITALL(isend,sendrequest,sendstatus,ierrmpi)
-      if(stagger_grid) call MPI_WAITALL(isend,sendrequest_stg,sendstatus_stg,ierrmpi)
-    end if
+    if (isend>0) call MPI_WAITALL(isend,sendrequest,sendstatus,ierrmpi)
+    if(nface_recv>0) call MPI_WAITALL(nface_recv,recvrequest_stg,recvstatus_stg,ierrmpi)
+    if(nface_send>0) call MPI_WAITALL(nface_send,sendrequest_stg,sendstatus_stg,ierrmpi)
 
     deallocate(recvstatus,recvrequest,sendstatus,sendrequest)
     if(stagger_grid) deallocate(recvstatus_stg,recvrequest_stg,sendstatus_stg,sendrequest_stg)
+
+    ! Finish newly coarsened physical states before ordinary split-state migration.
+    if(b1_split_amr) then
+      do iigrid=1,size(coarsened_local)
+        if(.not.coarsened_local(iigrid)) cycle
+        call b1_rebuild_from_faces(ps(iigrid))
+        call b1_remove_background(ixG^LL,ixM^LL,ps(iigrid)%w,ps(iigrid)%B01)
+        ps(iigrid)%ws=ps(iigrid)%ws-ps(iigrid)%B01s
+      end do
+    end if
 
     ! non-local coarsening done
     do ipe=0,npe-1
@@ -389,7 +403,7 @@ contains
   end subroutine proper_nesting
 
   !> coarsen sibling blocks into one block
-  subroutine coarsen_grid_siblings(igrid,ipe,child_igrid,child_ipe,active)
+  subroutine coarsen_grid_siblings(igrid,ipe,child_igrid,child_ipe,active,nface_send,nface_recv)
     use mod_global_parameters
     use mod_coarsen, only: coarsen_grid
     use mod_initialize_amr, only: initial_condition
@@ -399,6 +413,7 @@ contains
     integer, dimension(2^D&), intent(in) :: child_igrid, child_ipe
     logical, intent(in) :: active
 
+    integer,intent(inout) :: nface_send,nface_recv
     integer :: igridFi, ipeFi, ixCo^L, ixCoG^L, ixCoM^L, ic^D, idir
 
     if (ipe==mype) call alloc_node(igrid)
@@ -429,7 +444,7 @@ contains
              ixComin^D=ixMlo^D+(ic^D-1)*(ixMhi^D-ixMlo^D+1)/2;
              ixComax^D=ixMhi^D+(ic^D-2)*(ixMhi^D-ixMlo^D+1)/2;
 
-             call coarsen_grid(ps(igridFi),ixG^LL,ixM^LL,ps(igrid),ixG^LL,ixCo^L)
+             call coarsen_grid(ps(igridFi),ixG^LL,ixM^LL,ps(igrid),ixG^LL,ixCo^L,split_regrid=b1_split_amr)
              ! remove solution space of child
              !call dealloc_node(igridFi)
           else
@@ -437,7 +452,7 @@ contains
              ixCoGmax^D=ixGhi^D/2+nghostcells;
              ixCoM^L=ixCoG^L^LSUBnghostcells;
              call coarsen_grid(ps(igridFi),ixG^LL,ixM^LL,psc(igridFi), &
-                               ixCoG^L,ixCoM^L)
+                               ixCoG^L,ixCoM^L,split_regrid=b1_split_amr)
 
              !itag=ipeFi*max_blocks+igridFi
              itag=ipeFi+igridFi
@@ -448,8 +463,15 @@ contains
                do idir=1,ndim
                  !itag_stg=(npe+ipeFi+1)*max_blocks+igridFi*(ndir-1+idir)
                  itag_stg=(npe+ipeFi+1)+igridFi*(ndir-1+idir)
+                 if(b1_split_amr) itag_stg=itag
+                 nface_send=nface_send+1
                  call MPI_ISEND(psc(igridFi)%ws,1,type_coarse_block_stg(idir,ic^D),ipe,itag_stg, &
-                              icomm,sendrequest_stg(isend),ierrmpi)
+                              icomm,sendrequest_stg(nface_send),ierrmpi)
+                 if(b1_split_amr) then
+                   nface_send=nface_send+1
+                   call MPI_ISEND(psc(igridFi)%B01s,1,type_coarse_block_stg(idir,ic^D),ipe,itag_stg, &
+                                icomm,sendrequest_stg(nface_send),ierrmpi)
+                 end if
                end do
              end if
           end if
@@ -464,8 +486,15 @@ contains
                do idir=1,ndim
                  !itag_stg=(npe+ipeFi+1)*max_blocks+igridFi*(ndir-1+idir)
                  itag_stg=(npe+ipeFi+1)+igridFi*(ndir-1+idir)
+                 if(b1_split_amr) itag_stg=itag
+                 nface_recv=nface_recv+1
                  call MPI_IRECV(ps(igrid)%ws,1,type_sub_block_stg(idir,ic^D),ipeFi,itag_stg, &
-                                icomm,recvrequest_stg(irecv),ierrmpi)
+                                icomm,recvrequest_stg(nface_recv),ierrmpi)
+                 if(b1_split_amr) then
+                   nface_recv=nface_recv+1
+                   call MPI_IRECV(ps(igrid)%B01s,1,type_sub_block_stg(idir,ic^D),ipeFi,itag_stg, &
+                                  icomm,recvrequest_stg(nface_recv),ierrmpi)
+                 end if
                end do
              end if
           end if

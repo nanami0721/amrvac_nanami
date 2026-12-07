@@ -663,6 +663,8 @@ contains
     yy_ct_experimental = yinyang_enabled.and.stagger_grid
     ct_stage_split = stagger_grid.and.(ct_stage_split.or.yy_ct_experimental)
     yy_ct_face_moments = yy_ct_experimental.and.yy_ct_face_moments
+    if(refine_max_level>1.and.yy_ct_covariant_seam_emf.and..not.yy_ct_experimental) &
+      call mpistop('covariant AMR seam EMF requires Yin-Yang CT')
     yy_ct_covariant_seam_emf = yy_ct_experimental.and.yy_ct_covariant_seam_emf
 
     base_filename = basename_full

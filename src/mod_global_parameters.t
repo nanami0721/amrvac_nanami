@@ -821,6 +821,8 @@ module mod_global_parameters
   logical :: B0fieldAllocCoarse=.false.
   logical :: mhd_b1_split=.false.
   logical :: b1_split_zero_potential=.false.
+  ! Representation-aware AMR transfer is enabled only for zero-potential Yin-Yang CT.
+  logical :: b1_split_amr=.false.
   logical :: b1_split_native_header=.false.
   !> Use SI units (.true.) or use cgs units (.false.)
   logical :: SI_unit=.false.

@@ -177,8 +177,12 @@ updates the face fluxes. Radial edges use bilinear interpolation on the
 common radial mesh. Angular edges are integrated along the receiving arc,
 piece by piece where it crosses donor cells. The donor stencil must lie
 inside the other patch. Set `yy_ct_covariant_seam_emf=F` to reproduce the
-Cartesian midpoint transfer used by earlier runs. AMR uses its level-aware
-edge exchange and explicit `T` is supported only for fixed-grid Yin–Yang CT.
+Cartesian midpoint transfer used by earlier runs. AMR defaults to the
+ordinary level-aware transfer. Set `yy_ct_covariant_seam_emf=T` explicitly
+to use the covariant transfer on AMR. Each receiving edge is integrated in
+the donor chart using the actual leaf cells it crosses. The radial fraction
+inside a stretched donor cell uses physical face radii. A native coarse
+edge shared with finer leaves reads the oriented sum of their integrals.
 
 The mesh must satisfy the 3D/global-step restrictions. Classical total and
 internal energy are supported. The outer radial boundary uses `cont`. The

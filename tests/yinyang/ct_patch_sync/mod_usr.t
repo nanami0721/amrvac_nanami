@@ -217,7 +217,7 @@ contains
         end do
       end do
       call MPI_ALLREDUCE(holes,allholes,1,MPI_INTEGER,MPI_SUM,MPI_COMM_WORLD,ierrmpi)
-      if(allholes==0)bad=bad+1 ! The mixed corners must actually exercise phase 3.
+      if(allholes==0)bad=bad+1 ! Mixed corners must need the final face exchange.
       call yy_sync_ct_faces(patch,probe,.true.)
       do n=1,igridstail
         g=igrids(n);manual(g)%ws=probe(g)%ws;probe(g)%ws=base(g)%ws

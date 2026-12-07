@@ -1,32 +1,19 @@
-"""Map the author's 0415 OFF table onto the fixed CT mesh, in code units."""
+"""Map a three-component OFF table onto a fixed CT mesh, in code units."""
+import argparse
 from pathlib import Path
 import json
 import numpy as np
 
-NR, NT, NP = 600, 96, 280
-BUNIT = np.sqrt(4*np.pi*0.317538)
-qr = 1.00385144640014334
-rf = 1.8 + 18.2*np.expm1(np.arange(NR+1)*np.log(qr))/np.expm1(NR*np.log(qr))
-rc = (rf[:-1]+rf[1:])/2
-tf = np.deg2rad(np.arange(42, 139))
-pf = np.deg2rad(np.arange(-140, 141))
-width = np.r_[1.05**np.arange(19,-1,-1), np.ones(140), 1.05**np.arange(20)]
-source_faces = np.r_[0, np.cumsum(width)] * np.pi / width.sum()
-source_theta = (source_faces[1:]+source_faces[:-1])/2
-dphi = np.pi/180
-tc = (tf[:-1]+tf[1:])/2
-pc = (pf[:-1]+pf[1:])/2
-omega = (-np.diff(np.cos(tf))*dphi)[:,None]
-raw = np.memmap('field.bin', dtype='<f8', offset=16, shape=(3, NR, 180, 360), order='F')
-assert np.array_equal(np.fromfile('field.bin','<i4',4), [3,600,180,360])
-assert Path('field.bin').stat().st_size == 16 + raw.nbytes
+from geometry import Geometry
 
 def frame(t,p):
     t,p = np.broadcast_arrays(t,p)
     s,c,a,b = np.sin(t),np.cos(t),np.cos(p),np.sin(p)
     return np.stack([np.stack(v,-1) for v in [(s*a,s*b,c),(c*a,c*b,-s),(-b,a,0*p)]],-2)
 
-def stencil(t,p,patch,axis):
+def stencil(t,p,patch,axis,source_theta,nphi):
+    dphi = 2*np.pi/nphi
+    ntheta = len(source_theta)
     f = frame(t[:,None],p[None,:])
     if patch == 'yang':
         f = f[..., [0,2,1]] * [-1,1,1]
@@ -43,10 +30,10 @@ def stencil(t,p,patch,axis):
     wp = u-jj
     entries=[]
     for row,weight in [(ii-1,1-wt),(ii,wt)]:
-        shift = ((row<0)|(row>=180))*180
-        row = np.clip(row,0,179)
+        shift = ((row<0)|(row>=ntheta))*(nphi//2)
+        row = np.clip(row,0,ntheta-1)
         for col,w in [(jj,1-wp),(jj+1,wp)]:
-            col = (col+shift)%360
+            col = (col+shift)%nphi
             basis = frame(source_theta[row],(col+.5)*dphi)
             projection = (basis*f[...,axis,None,:]).sum(-1)
             entries.append((row,col,projection*(weight*w)[...,None]))
@@ -54,13 +41,25 @@ def stencil(t,p,patch,axis):
         return sum((shell[i,j]*v).sum(-1) for i,j,v in entries)
     return sample
 
-def prepare(patch):
-    radial, theta, phi = [stencil(t,p,patch,a) for a,(t,p) in enumerate([(tc,pc),(tf,pc),(tc,pf)])]
+def prepare(patch, geometry, raw, out):
+    NR, NT, NP = geometry.patch_shape
+    rf, tf, pf = geometry.axes()
+    rc, tc, pc = [(edges[:-1]+edges[1:])/2 for edges in (rf,tf,pf)]
+    source_faces = geometry.source_theta_faces()
+    source_theta = (source_faces[1:]+source_faces[:-1])/2
+    nphi = geometry.raw_shape[2]
+    dphi = np.deg2rad((geometry.phi_degrees[1]-geometry.phi_degrees[0])/NP)
+    source_dphi = 2*np.pi/nphi
+    omega = (-np.diff(np.cos(tf))*dphi)[:,None]
+    BUNIT = geometry.magnetic_unit
+    radial, theta, phi = [stencil(t,p,patch,a,source_theta,nphi)
+                          for a,(t,p) in enumerate([(tc,pc),(tf,pc),(tc,pf)])]
     shp = [(NR+1,NT,NP),(NR,NT+1,NP),(NR,NT,NP+1)]
-    path = Path(patch+'.bin')
+    path = out / (patch+'.bin')
+    bounds = [x for a in (rf,tf,pf) for x in (a[0],a[-1])]
     with path.open('wb') as f:
         np.array([NR,NT,NP],'<i4').tofile(f)
-        np.array([rf[0],rf[-1],tf[0],tf[-1],pf[0],pf[-1]],'<f8').tofile(f)
+        np.array(bounds,'<f8').tofile(f)
         f.truncate(60+sum(np.prod(s)*8 for s in shp))
     arrays=[]
     offset=60
@@ -74,7 +73,7 @@ def prepare(patch):
     for i,r in enumerate(rc):
         shell = np.ascontiguousarray(raw[:,i].transpose(1,2,0))/BUNIT
         if not np.isfinite(shell).all(): raise ValueError('Nonfinite source')
-        source_flux = shell[:,:,0]*(-np.diff(np.cos(source_faces)))[:,None]*dphi*r*r
+        source_flux = shell[:,:,0]*(-np.diff(np.cos(source_faces)))[:,None]*source_dphi*r*r
         net.append([source_flux.sum(),abs(source_flux).sum()])
         target=radial(shell)
         bt[i]=theta(shell)
@@ -90,7 +89,7 @@ def prepare(patch):
         center=(br[i+1]*rf[i+1]**2+br[i]*rf[i]**2)/(2*r*r)
         errors.append(np.sqrt(np.sum(omega*(center-target)**2)/np.sum(omega*target**2)))
         if i==0:
-            exact=np.stack([target,stencil(tc,pc,patch,1)(shell),stencil(tc,pc,patch,2)(shell)],-1)
+            exact=np.stack([target,stencil(tc,pc,patch,1,source_theta,nphi)(shell),stencil(tc,pc,patch,2,source_theta,nphi)(shell)],-1)
             mapped=np.stack([center,(bt[i,1:]+bt[i,:-1])/2,(bp[i,:,1:]+bp[i,:,:-1])/2],-1)
             angle=np.rad2deg(np.arctan2(np.linalg.norm(np.cross(exact,mapped),axis=-1),
                                          (exact*mapped).sum(-1)))
@@ -101,12 +100,20 @@ def prepare(patch):
                 inner_direction_degrees_p50_p95_p99=inclination,raw_max_net_over_unsigned=max(abs(net[:,0])/net[:,1]),
                 raw_inner_outer_signed_flux=(net[[0,-1],0]*BUNIT).tolist(),
                 raw_inner_outer_unsigned_flux=(net[[0,-1],1]*BUNIT).tolist())
-    Path(patch+'-fidelity.json').write_text(json.dumps(report,indent=2))
+    geometry.write_metadata(out,patch,geometry.patch_shape,geometry.radial_ratio,bounds)
+    (out / (patch+'-fidelity.json')).write_text(json.dumps(report,indent=2))
     print(patch,report,flush=True)
     return report
 
 if __name__ == '__main__':
-    reports = [prepare(p) for p in ('yin','yang')]
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--raw", type=Path, default=Path("field.bin"))
+    parser.add_argument("--out", type=Path, default=Path("."))
+    parser.add_argument("--geometry", type=Path)
+    args = parser.parse_args()
+    geometry = Geometry.load(args.geometry)
+    raw = geometry.read_raw(args.raw)
+    reports = [prepare(p,geometry,raw,args.out) for p in ('yin','yang')]
     # Stop for inspection if the radially integrated field departs substantially.
     if any(r['max_shell_relative_br_l2']>.05 or r['inner_direction_degrees_p50_p95_p99'][1]>2 for r in reports):
         raise RuntimeError('Field fidelity requires inspection before launch')

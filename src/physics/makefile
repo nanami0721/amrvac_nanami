@@ -7,3 +7,5 @@ FOBJECTS += mod_random_heating_3D.t mod_radloss_tables.t
 FOBJECTS += mod_wb_atmosphere.t
 FOBJECTS += mod_fld.t mod_opal_opacity.t mod_cak_opacity.t
 FOBJECTS += mod_rt_sc_opacity.t mod_rt_sc_kernel.t mod_rt_sc_state.t mod_rt_sc_solvers.t mod_rt_sc_slab.t
+FOBJECTS += mod_polytropic_parker.t
+mod_polytropic_parker.o: mod_comm_lib.mod

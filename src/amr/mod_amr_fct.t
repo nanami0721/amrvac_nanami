@@ -3,7 +3,7 @@ module mod_amr_fct
   private
 
   type facealloc
-    double precision, dimension(:^D&), pointer :: face
+    double precision, dimension(:^D&,:), allocatable :: face
   end type facealloc
 
   type fake_neighbors
@@ -33,23 +33,42 @@ module mod_amr_fct
   public :: already_fine
 
 contains
+  ! The quarter-cell offset of a tangential flux reconstruction.
+  pure elemental double precision function ct_coarse_face_slope(lower,center,upper,has_lower,has_upper) result(slope)
+    double precision,intent(in) :: lower,center,upper
+    logical,intent(in) :: has_lower,has_upper
+    if(has_lower.and.has_upper) then
+      slope=0.125d0*(upper-lower)
+    else if(has_upper) then
+      slope=0.25d0*(upper-center)
+    else if(has_lower) then
+      slope=0.25d0*(center-lower)
+    else
+      slope=0.d0
+    end if
+  end function ct_coarse_face_slope
+
   !> This subroutine performs a 2nd order prolongation for a staggered field F,
   !> preserving the divergence of the coarse cell.
   !> This is useful for preserving DivF=0.
   !> If DivF=f(x), a different algorithm must be used.
-  subroutine prolong_2nd_stg(sCo,sFi,ixCo^Lin,ixFi^Lin,dxCo^D,xComin^D,dxFi^D,xFimin^D,ghost,fine_^Lin)
+  subroutine prolong_2nd_stg(sCo,sFi,ixCo^Lin,ixFi^Lin,dxCo^D,xComin^D,dxFi^D,xFimin^D,ghost,fine_^Lin,frozen,faces_only,valid_coarse_faces)
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     use mod_global_parameters
     use mod_physics
 
     logical, intent(in)          :: ghost
     integer, intent(in)          :: ixCo^Lin, ixFi^Lin
     double precision, intent(in) :: dxCo^D, xComin^D, dxFi^D, xFimin^D
-    type(state), intent(in)      :: sCo
-    type(state), intent(inout)   :: sFi
+    type(state), target,intent(in)    :: sCo
+    type(state), target,intent(inout) :: sFi
     logical, optional :: fine_^Lin
+    logical,intent(in),optional :: frozen,faces_only
+    logical,intent(in),optional :: valid_coarse_faces(sCo%ixGs^S,nws)
 
     double precision :: eta^D, invdxCo^D
     double precision :: bfluxCo(sCo%ixGs^S,nws),bfluxFi(sFi%ixGs^S,nws)
+    logical :: coarse_face_present(sCo%ixGs^S,nws),check_coarse_faces
     double precision :: slopes(sCo%ixGs^S,ndim),B_energy_change(ixG^T)
     {^IFTHREED
     ! Directional bias, see pdf
@@ -67,7 +86,8 @@ contains
     integer :: hxFi^L,jxFi^L,hijxFi^L,hjixFi^L,hjjxFi^L
     integer :: iihxFi^L,iijxFi^L,ijhxFi^L,ijjxFi^L,ihixFi^L,ijixFi^L,ihjxFi^L
     integer :: jihxFi^L,jijxFi^L,jjhxFi^L,jjjxFi^L,jhixFi^L,jjixFi^L,jhjxFi^L
-    logical :: fine_^L
+    logical :: fine_^L, transport_frozen, skip_cells
+    double precision,pointer :: wCos(:^D&,:),wFis(:^D&,:)
 
     {^NOONED
     ! Note on the indices:
@@ -109,7 +129,18 @@ contains
     ixFismax^D=ixFimax^D;
 
 
-    associate(wCos=>sCo%ws, wFis=>sFi%ws,wCo=>sCo%w, wFi=>sFi%w)
+    transport_frozen=.false.
+    skip_cells=.false.
+    if(present(frozen)) transport_frozen=frozen
+    if(present(faces_only)) skip_cells=faces_only
+    if(transport_frozen) then
+      wCos=>sCo%B01s
+      wFis=>sFi%B01s
+    else
+      wCos=>sCo%ws
+      wFis=>sFi%ws
+    end if
+    associate(wFi=>sFi%w)
     ! Assemble general indices
     ixGsmin^D=sFi%ixGsmin^D;
     ixGsmax^D=sFi%ixGsmax^D;
@@ -125,6 +156,8 @@ contains
     bfluxCo = zero
     bfluxFi = zero 
     slopes  = zero 
+    check_coarse_faces=present(valid_coarse_faces)
+    if(check_coarse_faces) coarse_face_present=.false.
 
 
     invdxCo^D=1.d0/dxCo^D;
@@ -159,6 +192,7 @@ contains
         }
         bfluxCo(ixCosE^S,idim1)=bfluxCo(ixCosE^S,idim1)+bfluxFi(ixFisCmin^D:ixFisCmax^D:2,idim1)
      {end do^DE&\}
+      if(check_coarse_faces) coarse_face_present(ixCosE^S,idim1)=.true.
     end do
 
     ! Omit indices for already refined face, if any
@@ -187,7 +221,19 @@ contains
       end if
       \}
       ! Fill coarse flux array from coarse field
-      bfluxCo(ixCosE^S,idim1)=wCos(ixCosE^S,idim1)*sCo%surfaceC(ixCosE^S,idim1)
+      if(check_coarse_faces) then
+        coarse_face_present(ixCosE^S,idim1)=valid_coarse_faces(ixCosE^S,idim1)
+        if(any(coarse_face_present(ixCosE^S,idim1).and..not.ieee_is_finite(wCos(ixCosE^S,idim1)))) &
+          call mpistop('Yin-Yang B1 CT ghost prolongation received a non-finite coarse face')
+        where(coarse_face_present(ixCosE^S,idim1))
+          bfluxCo(ixCosE^S,idim1)=wCos(ixCosE^S,idim1)*sCo%surfaceC(ixCosE^S,idim1)
+        end where
+        ixCos^L=ixCosV^L(idim1);
+        if(any(.not.coarse_face_present(ixCos^S,idim1))) &
+          call mpistop('Yin-Yang B1 CT ghost prolongation is missing a coarse face mean')
+      else
+        bfluxCo(ixCosE^S,idim1)=wCos(ixCosE^S,idim1)*sCo%surfaceC(ixCosE^S,idim1)
+      end if
     end do
     ! Finished filling coarse flux array
 
@@ -201,7 +247,13 @@ contains
          ! Set up indices
          jxCos^L=ixCos^L+kr(idim2,^D);
          hxCos^L=ixCos^L-kr(idim2,^D);
-         slopes(ixCos^S,idim2)=0.125d0*(bfluxCo(jxCos^S,idim1)-bfluxCo(hxCos^S,idim1))
+         if(check_coarse_faces) then
+           slopes(ixCos^S,idim2)=ct_coarse_face_slope(bfluxCo(hxCos^S,idim1), &
+             bfluxCo(ixCos^S,idim1),bfluxCo(jxCos^S,idim1), &
+             coarse_face_present(hxCos^S,idim1),coarse_face_present(jxCos^S,idim1))
+         else
+           slopes(ixCos^S,idim2)=0.125d0*(bfluxCo(jxCos^S,idim1)-bfluxCo(hxCos^S,idim1))
+         end if
     {^IFTWOD
          do ix2=0,1
            ixFisCmin^D=ixFisVmin^D(idim1)+ix2*kr(^D,idim2);
@@ -216,7 +268,13 @@ contains
            ! Set up indices
            jxCos^L=ixCos^L+kr(idim3,^D);
            hxCos^L=ixCos^L-kr(idim3,^D);
-           slopes(ixCos^S,idim3)=0.125d0*(bfluxCo(jxCos^S,idim1)-bfluxCo(hxCos^S,idim1))
+           if(check_coarse_faces) then
+             slopes(ixCos^S,idim3)=ct_coarse_face_slope(bfluxCo(hxCos^S,idim1), &
+               bfluxCo(ixCos^S,idim1),bfluxCo(jxCos^S,idim1), &
+               coarse_face_present(hxCos^S,idim1),coarse_face_present(jxCos^S,idim1))
+           else
+             slopes(ixCos^S,idim3)=0.125d0*(bfluxCo(jxCos^S,idim1)-bfluxCo(hxCos^S,idim1))
+           end if
            if(lvc(idim1,idim2,idim3)<1) cycle
            do ix2=0,1
              do ix3=0,1
@@ -431,6 +489,7 @@ contains
       end where
     end do
 
+    if(transport_frozen.or.skip_cells) return
     if(phys_total_energy.and. .not.prolongprimitive) then
       B_energy_change(ixFi^S)=0.5d0*sum(wFi(ixFi^S,iw_mag(:))**2,dim=ndim+1)
     end if
@@ -453,13 +512,14 @@ contains
     use mod_forest, only: refine 
     use mod_global_parameters
     integer :: igrid, iigrid, idims, iside, ineighbor, ipe_neighbor
-    integer :: nx^D, i^D, ic^D, inc^D
+    integer :: nx^D, i^D, ic^D, inc^D, fields
 
     if (npe>1) then
       nsend_fc=0
       nrecv_fc=0
     end if
 
+    fields=merge(2,1,b1_split_amr)
     ! Size of the block face
     nx^D=ixMhi^D-ixMlo^D+1;
 
@@ -473,15 +533,17 @@ contains
           ineighbor   =neighbor(1,i^DD,igrid)
           ipe_neighbor=neighbor(2,i^DD,igrid)
           if (refine(ineighbor,ipe_neighbor)) then
-            allocate(pface(iside,^D,igrid)%face(1^D%1:nx^DD))
+            allocate(pface(iside,^D,igrid)%face(1^D%1:nx^DD,fields))
             !! Store the faces
             if (iside==1) then !! left side
-              pface(iside,^D,igrid)%face(1^D%1:nx^DD)=&
-                ps(igrid)%ws(ixMlo^D-1^D%ixM^T,^D)
+              pface(iside,^D,igrid)%face(1^D%1:nx^DD,1)=ps(igrid)%ws(ixMlo^D-1^D%ixM^T,^D)
+              if(b1_split_amr) pface(iside,^D,igrid)%face(1^D%1:nx^DD,2)=ps(igrid)%B01s(ixMlo^D-1^D%ixM^T,^D)
             else !! right side
-              pface(iside,^D,igrid)%face(1^D%1:nx^DD)=&
-                ps(igrid)%ws(ixMhi^D^D%ixM^T,^D)
+              pface(iside,^D,igrid)%face(1^D%1:nx^DD,1)=ps(igrid)%ws(ixMhi^D^D%ixM^T,^D)
+              if(b1_split_amr) pface(iside,^D,igrid)%face(1^D%1:nx^DD,2)=ps(igrid)%B01s(ixMhi^D^D%ixM^T,^D)
             end if
+            if(b1_split_amr) pface(iside,^D,igrid)%face(1^D%1:nx^DD,1)= &
+              pface(iside,^D,igrid)%face(1^D%1:nx^DD,1)+pface(iside,^D,igrid)%face(1^D%1:nx^DD,2)
             if (ipe_neighbor/=mype) nsend_fc(^D)=nsend_fc(^D)+1
           end if
         end if
@@ -542,7 +604,7 @@ contains
           nrecv=nrecv+nrecv_fc(^D)
           nsend=nsend+nsend_fc(^D)
           nx^D=1^D%nx^DD=ixMhi^DD-ixMlo^DD+1;
-          isize(^D)={nx^DD*}
+          isize(^D)={nx^DD*}*merge(2,1,b1_split_amr)
           recvsize=recvsize+nrecv_fc(^D)*isize(^D)
           sendsize=sendsize+nsend_fc(^D)*isize(^D)
        \}
@@ -651,7 +713,7 @@ contains
 
     do iigrid=1,igridstail; igrid=igrids(iigrid);
      {do iside=1,2
-        if (associated(pface(iside,^D,igrid)%face)) then
+        if (allocated(pface(iside,^D,igrid)%face)) then
           deallocate(pface(iside,^D,igrid)%face)
         end if
       end do\}
@@ -691,7 +753,7 @@ contains
     logical :: fine_^L
 
     integer :: ineighbor,ipe_neighbor,ibufnext
-    integer :: iside,iotherside,i^D,nx^D
+    integer :: iside,iotherside,i^D,nx^D,nface
 
     ! Size of the block face
     nx^D=ixMhi^D-ixMlo^D+1;
@@ -700,6 +762,7 @@ contains
     fine_min^D=.false.;
     fine_max^D=.false.;
     sFi%ws=zero
+    if(b1_split_amr) sFi%B01s=zero
 
     {^NOONED
     ! This face communication is not needed in 1D
@@ -718,22 +781,32 @@ contains
       if (ineighbor>0) then
         if (iside==1) then ! left side
           if (ipe_neighbor==mype) then
-            sFi%ws(ixMlo^D-1^D%ixM^T,^D)=pface(iotherside,^D,ineighbor)%face(1^D%1:nx^DD)
+            sFi%ws(ixMlo^D-1^D%ixM^T,^D)=pface(iotherside,^D,ineighbor)%face(1^D%1:nx^DD,1)
+            if(b1_split_amr) sFi%B01s(ixMlo^D-1^D%ixM^T,^D)=pface(iotherside,^D,ineighbor)%face(1^D%1:nx^DD,2)
           else
             ibufnext=ibuf_recv+isize(^D)
+            nface=size(sFi%ws(ixMlo^D-1^D%ixM^T,^D))
             sFi%ws(ixMlo^D-1^D%ixM^T,^D)=reshape(&
-                 source=recvbuffer(ibuf_recv:ibufnext-1),&
+                 source=recvbuffer(ibuf_recv:ibuf_recv+nface-1),&
+                 shape=shape(sFi%ws(ixMlo^D-1^D%ixM^T,^D)))
+            if(b1_split_amr) sFi%B01s(ixMlo^D-1^D%ixM^T,^D)=reshape(&
+                 source=recvbuffer(ibuf_recv+nface:ibufnext-1),&
                  shape=shape(sFi%ws(ixMlo^D-1^D%ixM^T,^D)))
             ibuf_recv=ibufnext
           end if
           fine_min^D=.true.
         else ! right side
           if (ipe_neighbor==mype) then
-            sFi%ws(ixMhi^D^D%ixM^T,^D)=pface(iotherside,^D,ineighbor)%face(1^D%1:nx^DD)
+            sFi%ws(ixMhi^D^D%ixM^T,^D)=pface(iotherside,^D,ineighbor)%face(1^D%1:nx^DD,1)
+            if(b1_split_amr) sFi%B01s(ixMhi^D^D%ixM^T,^D)=pface(iotherside,^D,ineighbor)%face(1^D%1:nx^DD,2)
           else
             ibufnext=ibuf_recv+isize(^D)
+            nface=size(sFi%ws(ixMhi^D^D%ixM^T,^D))
             sFi%ws(ixMhi^D^D%ixM^T,^D)=reshape(&
-                 source=recvbuffer(ibuf_recv:ibufnext-1),&
+                 source=recvbuffer(ibuf_recv:ibuf_recv+nface-1),&
+                 shape=shape(sFi%ws(ixMhi^D^D%ixM^T,^D)))
+            if(b1_split_amr) sFi%B01s(ixMhi^D^D%ixM^T,^D)=reshape(&
+                 source=recvbuffer(ibuf_recv+nface:ibufnext-1),&
                  shape=shape(sFi%ws(ixMhi^D^D%ixM^T,^D)))
             ibuf_recv=ibufnext
           end if

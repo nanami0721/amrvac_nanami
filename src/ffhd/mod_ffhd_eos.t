@@ -8,8 +8,7 @@
 !> seam, so the thermodynamic conversions are HD-like with one momentum
 !> component.
 !>
-!> ffhd_link_eos        -- wires eos%/phys_ pointers per eos_type (FI now;
-!>                         LTE/PI guarded until milestones 2/3).
+!> ffhd_link_eos        -- selects the EOS and physics callbacks for each eos_type.
 !> ffhd_bind_eos_to_source -- wires the thermal-conduction (tc_fl), radiative-
 !>                         cooling (rc_fl) and thermal-emission (te_fl_ffhd)
 !>                         fluid-port callbacks from eos%. This is what the
@@ -49,7 +48,7 @@ contains
             call mpistop("FFHD: ffhd_energy=.false. requires eos_type='FI'")
 
         ! FI / PI base conversions = ffhd's origin routines (single-component
-        ! KE). PI energy mode overrides them below (milestone 3). LTE routes
+        ! KE). PI energy mode overrides them below. LTE routes
         ! primitive<->conserved through ffhd_p_to_e / table inversion.
         if (eos%eos_type == 'FI' .or. eos%eos_type == 'PI') then
             eos%to_conserved => ffhd_to_conserved_origin

@@ -3,12 +3,24 @@ module mod_functions_bfield
   implicit none
   private
 
-  public :: get_divb
+  public :: get_divb, get_total_bfield
 
   !> Indices of the magnetic field
   integer, allocatable, public :: mag(:)
 
 contains
+
+  !> Read cell-centered physical B for a diagnostic or refinement callback.
+  !> Pass the corresponding state (block inside usr_refine_grid, for example).
+  subroutine get_total_bfield(s,ixI^L,ixO^L,w,b)
+    use mod_global_parameters
+    type(state),intent(in) :: s
+    integer,intent(in) :: ixI^L,ixO^L
+    double precision,intent(in) :: w(ixI^S,nw)
+    double precision,intent(out) :: b(ixI^S,ndir)
+    b(ixO^S,:)=w(ixO^S,iw_mag(:))
+    if(B0field) b(ixO^S,:)=b(ixO^S,:)+s%B0(ixO^S,:,0)
+  end subroutine get_total_bfield
 
   !> Calculate div B within ixO
   subroutine get_divb(w,ixI^L,ixO^L,divb,nth_in)

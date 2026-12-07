@@ -419,12 +419,19 @@ contains
     use mod_global_parameters
     use mod_usr_methods, only: usr_set_B0, usr_set_ct_potential_B0, usr_set_J0
     use mod_yinyang, only: yy_ct_covariant_seam_emf
-    logical :: has_potential, has_no_potential
+    logical :: has_potential, has_no_potential, fixed_grid_default
 
     has_potential=associated(usr_set_ct_potential_B0).and.associated(usr_set_J0)
     has_no_potential=.not.(associated(usr_set_ct_potential_B0).or.associated(usr_set_J0).or.associated(usr_set_B0))
-    if(refine_max_level==1.and.type_ct=='uct_hll'.and.flux_method(1)==fs_hll.and. &
-       allow_ct_background.and.allow_ct_b1_split.and.B0field_forcefree.and. &
+    fixed_grid_default=refine_max_level==1.and.(has_potential.or.has_no_potential)
+    if(refine_max_level>1.and.mhd_b1_split) then
+      if(.not.has_no_potential.or.B0field.or..not.yy_ct_experimental) &
+        call mpistop('Yin-Yang B1 AMR requires zero potential and experimental CT')
+      b1_split_amr=.true.
+    end if
+    if((fixed_grid_default.or.b1_split_amr).and.type_ct=='uct_hll'.and. &
+       all(flux_method(1:refine_max_level)==fs_hll).and. &
+       (allow_ct_background.or.b1_split_amr).and.allow_ct_b1_split.and.B0field_forcefree.and. &
        (has_potential.or.has_no_potential).and.(total_energy.or.mhd_internal_e).and. &
        .not.(has_equi_rho_and_p.or.clean_initial_divb.or.reset_grid.or.limit_on_wold.or.any(loglimit(mag)))) then
       ! B0field denotes allocated background storage. With no prescribed
@@ -436,7 +443,9 @@ contains
       phys_add_source_geom => mhd_add_source_geom_split
       phys_step_boundary => mhd_refresh_b1_background
     end if
-    if(mhd_b1_split.and.yy_ct_covariant_seam_emf.and.allow_ct_beta_blend) mhd_uct_beta_blend=.true.
+    if(b1_split_amr.and..not.b1_split_zero_potential) &
+      call mpistop('Yin-Yang B1 AMR requires HLL, UCT-HLL and an evolved energy')
+    if(.not.b1_split_amr.and.mhd_b1_split.and.yy_ct_covariant_seam_emf.and.allow_ct_beta_blend) mhd_uct_beta_blend=.true.
     if(yy_world_rank==0) write(*,'(a,l1,a,l1,a,l1)') &
       'Yin-Yang CT: covariant EMF=',yy_ct_covariant_seam_emf,', B1 split=',mhd_b1_split, &
       ', beta-weighted UCT=',mhd_uct_beta_blend
@@ -1644,9 +1653,9 @@ contains
     end if
 
     if(mhd_b1_split) then
-      if(ndim/=3.or.ndir/=3.or.refine_max_level/=1.or.lb_automatic.or.local_timestep.or. &
+      if(ndim/=3.or.ndir/=3.or.(refine_max_level/=1.and..not.b1_split_amr).or.lb_automatic.or.local_timestep.or. &
          internalboundary.or.clean_initial_divb.or.reset_grid) &
-        call mpistop('B1 splitting requires fixed 3-D grids and global timesteps')
+        call mpistop('B1 splitting requires supported 3-D grids and global timesteps')
       if(coordinate/=Cartesian.and.coordinate/=spherical.and.coordinate/=yinyang) &
         call mpistop('B1 splitting supports Cartesian, spherical, and Yin-Yang geometry')
       if(.not.B0field.or..not.B0field_forcefree.or..not.mhd_energy.or. &

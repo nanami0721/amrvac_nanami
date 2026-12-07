@@ -684,6 +684,10 @@ contains
       s%ws=0.d0
       s%ixGs^L=ixGs^L;
     end if
+    if(b1_split_amr) then
+      allocate(s%B01s(ixGs^S,1:nws))
+      s%B01s=zero
+    end if
     if(B0fieldAllocCoarse) then
       allocate(s%B0(ixG^S,1:ndir,0:ndim))
     end if
@@ -767,6 +771,7 @@ contains
     if(stagger_grid) then
       deallocate(s%ws)
     end if
+    if(b1_split_amr) deallocate(s%B01s)
     if(B0fieldAllocCoarse) then
       deallocate(s%B0)
     end if

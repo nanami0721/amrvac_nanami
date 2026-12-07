@@ -7,7 +7,7 @@ module mod_yinyang_staggered
   integer, parameter, public :: yy_face_location=1, yy_edge_location=2
   public :: yy_staggered_table, yy_staggered_build, yy_staggered_exchange
   public :: yy_staggered_clear, yy_staggered_basis, yy_staggered_offset
-  public :: yy_staggered_scalar_build, yy_staggered_scalar_exchange
+  public :: yy_staggered_scalar_build, yy_staggered_scalar_exchange, yy_staggered_scalar_requests
   integer,parameter,public :: yy_staggered_max_sources=128
   public :: yy_staggered_sources, yy_staggered_coordinates, yy_staggered_bracket
   abstract interface
@@ -181,18 +181,21 @@ contains
             do b=0,1
               do a=0,1
                 q=q+1;idx=base+[a,b,h];bc=max(0,idx/bn);loc=idx-bc*bn
+                w(q)=merge(1.d0-f(1),f(1),a==0)*merge(1.d0-f(2),f(2),b==0)*merge(1.d0-f(3),f(3),h==0)
                 if(present(sources)) then
-                  call sources(family,c,idx,qrank(:,q),qreq(:,:,q),qweight(:,q),qlevel(:,q),qterms(q))
-                  if(qterms(q)==0) valid=.false.
+                  qterms(q)=0
+                  ! Check only active terms. Close to a stretched radial
+                  ! lattice node, choosing the adjacent bracket may expose
+                  ! a zero-weight placeholder on the other AMR level.
+                  if(moments.or.abs(w(q))>32.d0*epsilon(1.d0)) then
+                    call sources(family,c,idx,qrank(:,q),qreq(:,:,q),qweight(:,q),qlevel(:,q),qterms(q))
+                    if(qterms(q)==0) valid=.false.
+                  end if
                 else
                   owner=owners(bc(1),bc(2),bc(3),1-patch)
                   if(owner<0) valid=.false.
                   qrank(1,q)=owner+1;qreq(:,1,q)=[ids(bc(1),bc(2),bc(3),1-patch),loc,c]
                   qterms(q)=1
-                end if
-                w(q)=merge(1.d0-f(1),f(1),a==0)*merge(1.d0-f(2),f(2),b==0)*merge(1.d0-f(3),f(3),h==0)
-                if(present(sources).and..not.moments) then
-                  if(abs(w(q))<=32.d0*epsilon(1.d0)) qterms(q)=0
                 end if
                 coord=[radial_sample(radial,idx(1),offset(1)),angular(:,1)+(idx(2:3)+offset(2:3))*step]
                 call yy_staggered_basis(coord(2),coord(3),1-patch,frame)
@@ -394,17 +397,12 @@ contains
     type(yy_staggered_table),intent(out) :: t
     integer,intent(in) :: comm,patch,bn(3),nn(3),directory(:,:),ends(0:),sites(:,:)
     double precision,intent(in) :: weight(:)
-    integer :: np,ierr,n,p,k,nt,ns,off,nb(3),bc(3),idx(3),c
-    integer,allocatable :: owner(:,:,:),id(:,:,:),peer(:),requests(:,:),out(:,:),cursor(:)
-    call MPI_COMM_SIZE(comm,np,ierr)
-    nt=size(weight);nb=nn/bn;t%comm=comm
+    integer :: n,nt,nb(3),bc(3),idx(3),c
+    integer,allocatable :: owner(:,:,:),id(:,:,:),peer(:),requests(:,:)
+    nt=size(weight);nb=nn/bn
     if(size(sites,1)/=4.or.size(sites,2)/=nt.or.ends(0)/=0.or.ends(ubound(ends,1))/=nt) call fail(comm,12)
     allocate(owner(0:nb(1)-1,0:nb(2)-1,0:nb(3)-1),id(0:nb(1)-1,0:nb(2)-1,0:nb(3)-1))
-    allocate(peer(nt),requests(5,nt),out(5,nt),cursor(np),t%sc(np),t%sd(np),t%rc(np),t%rd(np))
-    allocate(t%term_slot(nt),t%term_end(0:1,size(ends)-1))
-    t%term_end(0,:)=ends(:size(ends)-2)
-    t%term_end(1,:)=ends(1:)
-    t%term_weight=weight
+    allocate(peer(nt),requests(5,nt))
     owner=0
     do n=1,size(directory,2)
       if(directory(6,n)==patch) cycle
@@ -415,15 +413,37 @@ contains
       id(bc(1),bc(2),bc(3))=directory(4,n)
     end do
     if(any(owner==0)) call fail(comm,17)
-    t%sc=0
     do n=1,nt
       idx=sites(1:3,n);c=sites(4,n)
       if(c<1.or.c>3.or.any(idx< -1).or.any(idx>=nn)) call fail(comm,12)
       if(idx(c)<0) call fail(comm,12)
       bc=max(0,idx/bn)
-      p=owner(bc(1),bc(2),bc(3));peer(n)=p
+      peer(n)=owner(bc(1),bc(2),bc(3))
       requests(:,n)=[id(bc(1),bc(2),bc(3)),idx-bc*bn,c]
-      t%sc(p)=t%sc(p)+1
+    end do
+    call yy_staggered_scalar_requests(t,comm,ends,peer,requests,weight)
+  end subroutine
+
+  ! Build the same scalar schedule from actual rank/block requests in a
+  ! mixed-level mesh. Peer indices are one-based, as in the uniform route.
+  subroutine yy_staggered_scalar_requests(t,comm,ends,peer,requests,weight)
+    type(yy_staggered_table),intent(out) :: t
+    integer,intent(in) :: comm,ends(0:),peer(:),requests(:,:)
+    double precision,intent(in) :: weight(:)
+    integer :: np,ierr,n,p,nt,ns,off
+    integer,allocatable :: out(:,:),cursor(:)
+    call MPI_COMM_SIZE(comm,np,ierr)
+    t%comm=comm;nt=size(weight)
+    if(size(peer)/=nt.or.size(requests,1)/=5.or.size(requests,2)/=nt.or. &
+       ends(0)/=0.or.ends(ubound(ends,1))/=nt.or.any(peer<1).or.any(peer>np)) call fail(comm,12)
+    allocate(out(5,nt),cursor(np),t%sc(np),t%sd(np),t%rc(np),t%rd(np))
+    allocate(t%term_slot(nt),t%term_end(0:1,size(ends)-1))
+    t%term_end(0,:)=ends(:size(ends)-2)
+    t%term_end(1,:)=ends(1:)
+    t%term_weight=weight
+    t%sc=0
+    do n=1,nt
+      t%sc(peer(n))=t%sc(peer(n))+1
     end do
     t%sd(1)=0
     do p=2,np

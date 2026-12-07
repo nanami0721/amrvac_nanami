@@ -10,7 +10,7 @@
 !> cooling) and large column mass at the footpoints (suppressed chromospheric
 !> cooling).
 !>
-!> Currently supports 1D slab_uniform geometry with AMR (Phase 1).
+!> Supports 1D slab_uniform geometry with AMR.
 module mod_escape_probability
   use mod_global_parameters, only: std_len
   implicit none

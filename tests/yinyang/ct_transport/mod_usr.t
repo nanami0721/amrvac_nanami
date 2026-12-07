@@ -2,22 +2,24 @@
 module mod_usr
   use mod_mhd
   use mod_physics, only: phys_to_conserved,phys_get_pthermal
-  use mod_yinyang, only: yy_basis,yy_position
-  use mod_functions_bfield, only: get_divb
+  use mod_yinyang, only: yy_basis,yy_position,yy_ct_edge_is_owner,yy_runtime_ct_edges
+  use mod_functions_bfield, only: get_divb,get_total_bfield
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   implicit none
   logical :: initialized=.false.
-  logical :: native_control=.false.,save_samples=.false.
+  logical :: native_control=.false.,save_samples=.false.,seam_diagnostics=.false.
   integer :: reference_patch=0,frame_patch=0,refined_patches=0
   integer :: direction=1,placement=1
   double precision :: amplitude=1.d-3,radius=0.35d0,origin(3),velocity(3),normal(3),a0
+  double precision :: guide=0.d0,gas_pressure=0.1d0
   integer :: stage_calls=0,last_iteration=-1,history_unit,test_world_rank
   double precision :: largest_emf=0.d0
 contains
   subroutine usr_init()
     integer :: n
     double precision :: phi
-    namelist /transport_test/ direction,placement,amplitude,radius,native_control,reference_patch,save_samples,refined_patches
+    namelist /transport_test/ direction,placement,amplitude,radius,native_control,reference_patch, &
+      save_samples,refined_patches,seam_diagnostics,guide,gas_pressure
     do n=1,size(par_files)
       open(unitpar,file=trim(par_files(n)),status='old')
       read(unitpar,transport_test,end=10)
@@ -55,7 +57,7 @@ contains
     double precision :: frame(3,3)
     if(iB<=2)call mpistop('native fluid boundary is angular only')
     w(ixO^S,rho_)=1.d0
-    w(ixO^S,p_)=0.1d0
+    w(ixO^S,p_)=gas_pressure
     {do ix^DB=ixOmin^DB,ixOmax^DB\}
       call yy_basis(x(ix^D,2),x(ix^D,3),reference_patch,frame)
       w(ix^D,mom(:))=matmul(transpose(frame),velocity)
@@ -71,7 +73,7 @@ contains
     frame_patch=yy_patch
     if(native_control)frame_patch=reference_patch
     w(ixO^S,rho_)=1.d0
-    w(ixO^S,p_)=0.1d0
+    w(ixO^S,p_)=gas_pressure
     frame_patch=yy_patch
     if(native_control)frame_patch=reference_patch
     {do ix^DB=ixOmin^DB,ixOmax^DB\}
@@ -97,6 +99,9 @@ contains
       ss=sum(q*q)/radius**2
       cart=0.d0
       if(ss<1.d0)cart=a0*(1.d0-ss)**4*normal
+      if(guide/=zero) cart=cart+half*guide* &
+        [velocity(2)*pos(3)-velocity(3)*pos(2),velocity(3)*pos(1)-velocity(1)*pos(3), &
+         velocity(1)*pos(2)-velocity(2)*pos(1)]
       A(ix^D)=dot_product(cart,frame(:,idir))
     {end do\}
   end subroutine
@@ -119,7 +124,103 @@ contains
       if(.not.all(ieee_is_finite(fluxes(g)%edge))) call mpistop('nonfinite static-test EMF')
       largest_emf=max(largest_emf,maxval(abs(fluxes(g)%edge)))
     end do
+    if(seam_diagnostics.and.it==0) call sample_stage(qt,qdt,sCT,fluxes)
   end subroutine
+  subroutine sample_stage(qt,qdt,s,fluxes)
+    double precision,intent(in) :: qt,qdt
+    type(state),target,intent(in) :: s(max_blocks)
+    type(ct_stage_flux),intent(in) :: fluxes(:)
+    type(ct_stage_flux),allocatable :: preview(:)
+    double precision :: field(ixG^T,3),p(ixG^T),beta,b2,twice_p,lower(3),upper(3),offset(3),width
+    integer :: n,g,c,i,j,k,d1,d2,u,trace,bn(3),nn(3),origin(3),lo(3),a(3),b(3),q(3),v(3)
+    logical :: seam
+    character(len=64) :: name
+    write(name,'(a,i0,a)') 'seam-emf-rank-',test_world_rank,'.txt'
+    open(newunit=trace,file=name,status='unknown',position='append')
+    if(stage_calls==1) then
+      write(trace,'(2a)') '# stage patch level c i j k owner qt qdt beta original mapped ', &
+        'rlo theta_lo phi_lo rhi theta_hi phi_hi'
+      write(name,'(a,i0,a)') 'edge-integral-rank-',test_world_rank,'.txt'
+      open(newunit=u,file=name,status='replace')
+      write(u,'(a)') '# patch level block_i block_j block_k c i j k beta edge_integral'
+    end if
+    ! Apply the actual runtime schedule to scratch. The production edge
+    ! workspace is retained for the real transfer immediately after this hook.
+    allocate(preview(max_blocks))
+    do n=1,igridstail
+      g=igrids(n)
+      preview(g)%edge=fluxes(g)%edge
+    end do
+    call yy_runtime_ct_edges(s,preview)
+    bn=[block_nx1,block_nx2,block_nx3]
+    do n=1,igridstail
+      g=igrids(n);block=>s(g)
+      origin=([node(pig1_,g),node(pig2_,g),node(pig3_,g)]-1)*bn
+      nn=[domain_nx1,domain_nx2,domain_nx3]*2**(s(g)%level-1)
+      call get_total_bfield(s(g),ixG^LL,ixG^LL,s(g)%w,field)
+      call phys_get_pthermal(s(g)%w,s(g)%x,ixG^LL,ixG^LL,p)
+      do c=1,3
+        d1=mod(c,3)+1;d2=mod(c+1,3)+1
+        a=0;a(d1)=1;b=0;b(d2)=1
+        lo=[ixMlo1,ixMlo2,ixMlo3]-1;lo(c)=lo(c)+1
+        do k=lo(3),ixMhi3
+          do j=lo(2),ixMhi2
+            do i=lo(1),ixMhi1
+              q=[i,j,k]
+              v=origin+q-[ixMlo1,ixMlo2,ixMlo3]
+              seam=(c/=2.and.(v(2)==-1.or.v(2)==nn(2)-1)).or.(c/=3.and.(v(3)==-1.or.v(3)==nn(3)-1))
+              if(stage_calls/=1.and..not.seam) cycle
+              b2=magnetism(q)+magnetism(q+a)+magnetism(q+b)+magnetism(q+a+b)
+              twice_p=two*(pressure(q)+pressure(q+a)+pressure(q+b)+pressure(q+a+b))
+              beta=huge(one)
+              if(b2>tiny(one)) beta=twice_p/b2
+              if(stage_calls==1) write(u,'(9(i0,1x),2(es25.16,1x))') &
+                yy_patch,s(g)%level,origin,c,v,beta,fluxes(g)%edge(i,j,k,c)
+              if(.not.seam) cycle
+              if(.not.yy_ct_edge_is_owner(g,q,c)) cycle
+              offset=half;offset(c)=zero
+              lower=s(g)%x(i,j,k,:)+offset*s(g)%dx(i,j,k,:)
+              width=s(g)%dx(i,j,k,c)
+              upper=lower
+              lower(c)=lower(c)-half*width;upper(c)=upper(c)+half*width
+              write(trace,'(8(i0,1x),11(es25.16,1x))') stage_calls,yy_patch,s(g)%level,c,v,test_world_rank, &
+                qt,qdt,beta,fluxes(g)%edge(i,j,k,c),preview(g)%edge(i,j,k,c),lower,upper
+            end do
+          end do
+        end do
+      end do
+    end do
+    if(stage_calls==1) close(u)
+    close(trace)
+  contains
+    double precision function magnetism(q) result(b2)
+      integer,intent(in) :: q(3)
+      b2=sum(field(q(1),q(2),q(3),:)**2)
+    end function
+    double precision function pressure(q) result(pth)
+      integer,intent(in) :: q(3)
+      pth=p(q(1),q(2),q(3))
+    end function
+  end subroutine
+
+  ! Solid-angle support on one common shell. Clip the interior angular
+  ! rectangle so the seam-band area is independent of AMR patch layout.
+  double precision function seam_sample_area(s,i,j,k) result(area)
+    type(state),intent(in) :: s
+    integer,intent(in) :: i,j,k
+    double precision,parameter :: shell=1.5d0,width=0.125d0
+    double precision :: lo(3),hi(3),left(2),right(2)
+    lo=s%x(i,j,k,:)-half*s%dx(i,j,k,:)
+    hi=s%x(i,j,k,:)+half*s%dx(i,j,k,:)
+    area=zero
+    if(shell<lo(1).or.shell>=hi(1)) return
+    left=max(lo(2:3),[xprobmin2,xprobmin3]+width)
+    right=min(hi(2:3),[xprobmax2,xprobmax3]-width)
+    area=(cos(lo(2))-cos(hi(2)))*(hi(3)-lo(3))
+    if(all(right>left)) area=area-(cos(left(1))-cos(right(1)))*(right(2)-left(2))
+    area=max(zero,area)*shell**2
+  end function
+
   subroutine advanced(iit,qt)
     integer,intent(in) :: iit
     double precision,intent(in) :: qt
@@ -130,6 +231,7 @@ contains
     double precision,intent(in) :: qt
     integer :: n,g,i,j,k,c,bc(3),gi(3),bn(3),nn(3),lo(3),hi(3),fl(3),u,callsmin,callsmax
     double precision :: divb(ixG^T),pth(ixG^T),local(11),maximum(11),mins(2),minimum(2),tot(12),total(12)
+    double precision :: total_b(ixG^T,3),area,v2,seam_local(2),seam_total(2)
     double precision :: error,frame(3,3),expected(3),pos(3),cart(3),q(3),ss,weight,other(3),theta,phi,vol,b2
     logical :: seam,radial,active
     character(len=80) :: name
@@ -143,7 +245,7 @@ contains
       if(test_world_rank==0)open(newunit=history_unit,file='transport-history.txt',status='replace')
       call sleep(1)
     end if
-    local=0.d0;mins=huge(1.d0);tot=0.d0
+    local=0.d0;mins=huge(1.d0);tot=0.d0;seam_local=zero
     lo=[ixMlo1,ixMlo2,ixMlo3];hi=[ixMhi1,ixMhi2,ixMhi3]
     bn=[block_nx1,block_nx2,block_nx3];nn=[domain_nx1,domain_nx2,domain_nx3]
     do n=1,igridstail
@@ -153,6 +255,7 @@ contains
       if(.not.all(ieee_is_finite(ps(g)%w)))call mpistop('nonfinite static-test state')
       call get_divb(ps(g)%w,ixG^LL,ixG^LL,divb)
       call phys_get_pthermal(ps(g)%w,ps(g)%x,ixG^LL,ixM^LL,pth)
+      if(seam_diagnostics) call get_total_bfield(ps(g),ixG^LL,ixM^LL,ps(g)%w,total_b)
       do k=ixGlo3,ixGhi3
         do j=ixGlo2,ixGhi2
           do i=ixGlo1,ixGhi1
@@ -175,6 +278,12 @@ contains
             if(ss<1.d0)expected=-8.d0*a0/radius**2*(1.d0-ss)**3* &
               [q(2)*normal(3)-q(3)*normal(2),q(3)*normal(1)-q(1)*normal(3),q(1)*normal(2)-q(2)*normal(1)]
             cart=matmul(frame,ps(g)%w(i,j,k,mag(:)))
+            if(seam_diagnostics) then
+              cart=matmul(frame,total_b(i,j,k,:))-guide*velocity
+              area=seam_sample_area(ps(g),i,j,k)
+              v2=sum((matmul(frame,ps(g)%w(i,j,k,mom(:)))/ps(g)%w(i,j,k,rho_)-velocity)**2)
+              seam_local=seam_local+area*[one,v2]
+            end if
             error=sqrt(sum((cart-expected)**2))
             local(5)=max(local(5),error)
             local(6)=max(local(6),sqrt(sum((matmul(frame,ps(g)%w(i,j,k,mom(:)))/ps(g)%w(i,j,k,rho_)-velocity)**2)))
@@ -202,6 +311,11 @@ contains
         end do
       end do
     end do
+    if(seam_diagnostics) then
+      call MPI_ALLREDUCE(seam_local,seam_total,2,MPI_DOUBLE_PRECISION,MPI_SUM,MPI_COMM_WORLD,ierrmpi)
+      if(test_world_rank==0) write(*,'(a,i0,3(1x,es25.16))') &
+        'CT_SEAM_VELOCITY_RMS ',iit,qt,seam_total(1),sqrt(seam_total(2)/seam_total(1))
+    end if
     local(9)=largest_emf
     call MPI_ALLREDUCE(local,maximum,11,MPI_DOUBLE_PRECISION,MPI_MAX,MPI_COMM_WORLD,ierrmpi)
     call MPI_ALLREDUCE(mins,minimum,2,MPI_DOUBLE_PRECISION,MPI_MIN,MPI_COMM_WORLD,ierrmpi)

@@ -2,6 +2,7 @@ module mod_b0
   implicit none
   private
   public :: set_B0_grid, rebuild_split_background
+  public :: b1_add_background, b1_remove_background, b1_frozen_center, b1_rebuild_from_faces
 
 contains
 
@@ -20,6 +21,62 @@ contains
       if(stagger_grid) s%B0(ixG^T,idir,idir)=s%B00(ixG^T,idir,idir)+s%B01s(ixG^T,idir)
     end do
   end subroutine rebuild_split_background
+
+  ! The solver energy contains only the evolved magnetic energy. Transfer
+  ! uses physical total energy, with the same kinetic and thermal terms.
+  subroutine b1_add_background(ixI^L,ixO^L,w,background)
+    use mod_global_parameters
+    use mod_physics, only: phys_total_energy
+    integer,intent(in) :: ixI^L,ixO^L
+    double precision,intent(inout) :: w(ixI^S,nw)
+    double precision,intent(in) :: background(ixI^S,ndir)
+    if(phys_total_energy) w(ixO^S,iw_e)=w(ixO^S,iw_e)+ &
+      sum(background(ixO^S,:)*(w(ixO^S,iw_mag(:))+half*background(ixO^S,:)),dim=ndim+1)
+    w(ixO^S,iw_mag(:))=w(ixO^S,iw_mag(:))+background(ixO^S,:)
+  end subroutine b1_add_background
+
+  subroutine b1_remove_background(ixI^L,ixO^L,w,background)
+    use mod_global_parameters
+    use mod_physics, only: phys_total_energy
+    integer,intent(in) :: ixI^L,ixO^L
+    double precision,intent(inout) :: w(ixI^S,nw)
+    double precision,intent(in) :: background(ixI^S,ndir)
+    if(phys_total_energy) w(ixO^S,iw_e)=w(ixO^S,iw_e)- &
+      sum(background(ixO^S,:)*(w(ixO^S,iw_mag(:))-half*background(ixO^S,:)),dim=ndim+1)
+    w(ixO^S,iw_mag(:))=w(ixO^S,iw_mag(:))-background(ixO^S,:)
+  end subroutine b1_remove_background
+
+  subroutine b1_frozen_center(s,ixO^L,center)
+    use mod_global_parameters
+    type(state),intent(in) :: s
+    integer,intent(in) :: ixO^L
+    double precision,intent(out) :: center(ixO^S,ndir)
+    integer :: c,hx^L
+    do c=1,ndim
+      hx^L=ixO^L-kr(c,^D);
+      center(ixO^S,c)=half/s%surface(ixO^S,c)*(s%B01s(ixO^S,c)*s%surfaceC(ixO^S,c) &
+        +s%B01s(hx^S,c)*s%surfaceC(hx^S,c))
+    end do
+  end subroutine b1_frozen_center
+
+  subroutine b1_rebuild_from_faces(s,old_faces)
+    use mod_global_parameters
+    type(state),intent(inout) :: s
+    double precision,intent(in),optional :: old_faces(ixMlo^D-1:ixMhi^D,nws)
+    double precision :: center(ixG^T,ndir)
+    integer :: c,hx^L
+    call b1_frozen_center(s,ixG^LL,center)
+    if(present(old_faces)) then
+      do c=1,ndim
+        hx^L=ixM^LL-kr(c,^D);
+        where(s%B01s(ixM^T,c)==old_faces(ixM^T,c).and.s%B01s(hx^S,c)==old_faces(hx^S,c))
+          center(ixM^T,c)=s%B01(ixM^T,c)
+        end where
+      end do
+    end if
+    s%B01=center
+    call rebuild_split_background(s)
+  end subroutine b1_rebuild_from_faces
 
   subroutine set_B0_grid(igrid)
     use mod_global_parameters
