@@ -1,0 +1,25 @@
+&methodlist
+ yy_ct_covariant_seam_emf=T
+/
+&meshlist
+ refine_max_level=3
+ refine_criterion=1
+ ditregrid=10
+/
+&mhd_list
+ mhd_b1_split=T
+ mhd_uct_beta_blend=T
+/
+&off_init
+ variant=3
+ wind_inner_bc='char_reference'
+ off_amr=T
+ frozen_fraction=0.d0
+ face_table_dir='../tables'
+/
+&current_amr
+ low_corona_radius=2.5d0
+ latitude_limit=75.d0,60.d0
+ refine_current=1.d0,0.25d0
+ coarsen_current=0.125d0
+/

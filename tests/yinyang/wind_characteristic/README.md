@@ -1,6 +1,6 @@
 # Spherical characteristic boundary for ideal MHD wind
 
-For the four Yin–Yang CT inner-boundary comparisons with synthetic or OFF input, see [Y0–Y3 fixed-flux tests](ct_fixed_flux/README.md).
+For the Yin–Yang CT boundary and AMR comparisons, see the [Y0–Y4 fixed-flux tests](ct_fixed_flux/README.md).
 
 Use the patch matching the source revision and build in a separate run tree.
 
