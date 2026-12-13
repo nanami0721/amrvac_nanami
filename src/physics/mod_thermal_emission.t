@@ -3686,7 +3686,8 @@ module mod_thermal_emission
       do i=ilo+1,ihi
         key=idx(i)
         j=i-1
-        do while (j>=ilo .and. segments(2,idx(j))>segments(2,key))
+        do while (j>=ilo)
+          if (.not. (segments(2,idx(j))>segments(2,key))) exit
           idx(j+1)=idx(j)
           j=j-1
         enddo
@@ -4501,7 +4502,8 @@ module mod_thermal_emission
       do i=2,nt
         key=tvals(i)
         j=i-1
-        do while (j>=1 .and. tvals(j)>key)
+        do while (j>=1)
+          if (.not. (tvals(j)>key)) exit
           tvals(j+1)=tvals(j)
           j=j-1
         enddo
