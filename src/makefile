@@ -42,6 +42,7 @@ amrvac.o: mod_particles.mod
 amrvac.o: mod_physics.mod
 amrvac.o: mod_rt_sc_slab.mod
 amrvac.o: mod_selectgrids.mod
+amrvac.o: mod_synoptic.mod
 amrvac.o: mod_timing.mod
 amrvac.o: mod_trac.mod
 amrvac.o: mod_usr.mod
@@ -189,6 +190,7 @@ mod_convert_files.o: mod_global_parameters.mod
 mod_convert_files.o: mod_magnetic_helicity.mod
 mod_convert_files.o: mod_magnetic_topology.mod
 mod_convert_files.o: mod_physics.mod
+mod_convert_files.o: mod_synoptic.mod
 mod_convert_files.o: mod_thermal_emission.mod
 mod_convert_files.o: mod_usr_methods.mod
 mod_data_driven_boundary.o: mod_comm_lib.mod
@@ -534,6 +536,7 @@ mod_magnetic_reference_fv.o: mod_forest.mod
 mod_magnetic_reference_fv.o: mod_geometry.mod
 mod_magnetic_reference_fv.o: mod_global_parameters.mod
 mod_magnetic_reference_fv.o: mod_multigrid_coupling.mod
+mod_magnetic_topology.o: mod_yinyang_topology.mod
 mod_magnetic_topology.o: mod_comm_lib.mod
 mod_magnetic_topology.o: mod_geometry.mod
 mod_magnetic_topology.o: mod_ghostcells_update.mod
@@ -835,6 +838,12 @@ mod_supertimestepping.o: mod_ghostcells_update.mod
 mod_supertimestepping.o: mod_global_parameters.mod
 mod_supertimestepping.o: mod_physics.mod
 mod_supertimestepping.o: mod_small_values.mod
+mod_synoptic.o: mod_comm_lib.mod mod_constants.mod mod_geometry.mod mod_global_parameters.mod mod_physics.mod
+mod_synoptic.o: mod_synoptic_shell.mod mod_synoptic_white.mod
+mod_synoptic_shell.o: mod_comm_lib.mod mod_eos.mod mod_geometry.mod mod_global_parameters.mod mod_physics.mod
+mod_synoptic_shell.o: mod_yinyang_rays.mod mod_yinyang.mod mod_b0.mod
+mod_synoptic_white.o: mod_comm_lib.mod mod_eos.mod mod_geometry.mod mod_global_parameters.mod
+mod_synoptic_white.o: mod_physics.mod mod_thermal_emission.mod mod_yinyang_rays.mod
 mod_tdfluxrope.o: mod_global_parameters.mod
 mod_thermal_conduction.o: mod_comm_lib.mod
 mod_thermal_conduction.o: mod_constants.mod
@@ -843,6 +852,7 @@ mod_thermal_conduction.o: mod_geometry.mod
 mod_thermal_conduction.o: mod_global_parameters.mod
 mod_thermal_conduction.o: mod_small_values.mod
 mod_thermal_conduction.o: mod_supertimestepping.mod
+mod_thermal_emission.o: mod_yinyang_rays.mod
 mod_thermal_emission.o: mod_comm_lib.mod
 mod_thermal_emission.o: mod_constants.mod
 mod_thermal_emission.o: mod_eos.mod
@@ -935,5 +945,8 @@ mod_yinyang_ct_coupling.o: mod_yinyang_staggered.mod
 mod_yinyang.o: mod_yinyang_ct_coupling.mod
 
 mod_yinyang.o: mod_yinyang_patch_sync.mod
+
+mod_yinyang_rays.o: mod_constants.mod
+mod_yinyang_topology.o: mod_yinyang_glm_amr.mod mod_global_parameters.mod mod_comm_lib.mod mod_trace_field.mod
 
 mod_advance.o: mod_yinyang.mod

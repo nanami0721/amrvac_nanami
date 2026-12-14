@@ -5,7 +5,10 @@ This note records the validation scope for the synthetic-emission extensions in
 
 ## Compatibility baseline
 
-The default `&emissionlist` behavior remains unchanged:
+Spherical and Yin–Yang images default to an opaque sphere at the inner
+radial face (`R_opt_thick=-1.d0`). To use a one-solar-radius photosphere,
+set `R_opt_thick=1.d0`. Set it to zero for an unobstructed view through the
+empty cavity. The other `&emissionlist` defaults include
 
 - `radiation_transfer='thin'`
 - `ray_method='auto'`
@@ -120,8 +123,13 @@ Supported today:
 - LASCO-like white-light `B` and `pB` images on spherical grids.
 - EUV spectra on spherical grids through the legacy instrument-resolution
   spectral path.
-- occultation/opaque-inner-region handling through `R_opt_thick` for EUV/SXR
-  visibility checks and the white-light occultor parameters for LASCO products.
+- `R_opt_thick` for EUV, SXR and white-light visibility. Native spherical
+  rays stop at the near surface even if it falls inside a cell. The legacy
+  projector uses subcell centers. The LASCO instrument mask is independent.
+- The [Yin–Yang regression](../tests/yinyang/radiation/check.py) checks
+  the visible chord length for the default surface, an explicit photosphere,
+  a transparent cavity and a surface inside the mesh. It also compares B and
+  pB from opposite views with an unobstructed integration.
 
 Not supported yet:
 

@@ -24,6 +24,7 @@ program amrvac
   use mod_coarsen_refine, only: amr_rebalance
   use mod_trac, only: initialize_trac_after_settree
   use mod_convert_files, only: generate_plotfile
+  use mod_synoptic, only: synoptic_prepare
   use mod_comm_lib, only: comm_start, comm_start_patch, comm_finalize,mpistop
   use mod_escape_probability, only: escape_prob_compute_colmass
   use mod_rt_sc_slab, only: rt_sc_solve, rt_sc_active
@@ -64,6 +65,7 @@ program amrvac
   if (associated(phys_bind_eos_to_source)) call phys_bind_eos_to_source()
 
   call initialize_amrvac() !> Grid bounds are set up here (ixG^D_ etc)
+  if(convert_type=='synoptic_mpi') call synoptic_prepare()
 
   if (restart_from_file /= undefined) then
      ! restart from previous file or dat file conversion
@@ -106,6 +108,13 @@ program amrvac
 
      ! update ghost cells for all need-boundary variables
      call getbc(global_time,0.d0,ps,iwstart,nwgc)
+
+     ! Sample the checkpoint on its native AMR tree after synchronizing boundaries.
+     if(convert_type=='synoptic_mpi') then
+       call generate_plotfile
+       call comm_finalize
+       stop
+     end if
 
      ! reset AMR grid
      if (reset_grid) then

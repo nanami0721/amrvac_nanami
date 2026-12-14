@@ -1258,9 +1258,10 @@ of the image is located in a plane given by the LOS and the z direction of the s
 In spherical coordinate, the definations of 'LOS_theta' and 'LOS_phi' are the same with theta and
 phi of the coodinate, but 'LOS_theta' and 'LOS_phi' are in degree.
 
-The whitelight emission supposed observed by LASCO can be synthesized, and the instrument related parameter
-refers to 'whitelight_instrument'. User can specify the radius of the occultor of the instrument with 
-'R_occultor' (in solar radius).
+For LASCO white-light images, `whitelight_instrument` sets the telescope and
+its occulting disk. C1, C2 and C3 use 1.1, 2 and 3.7 solar radii, respectively.
+Set `R_occultor` to a value greater than 1 in solar radii to override the disk.
+It blocks the whole line of sight, including foreground emission.
 
 
 ![](figmovdir/LOS_emission.png)
@@ -1305,11 +1306,39 @@ For example, we can double the spatial resolution by setting 'instrument_resolut
 The default unit of length for the outputed image is arcsec and the related variables in .par file, 
 but user can set 'activate_unit_arcsec' to F to use the simulation length unit.
 
-Only Cartesian and spherical coordinate systems are supported currently. In spherical coordinate,
-the region below 'R_opt_thick' (in solar radius, default value is 1) is treated as opaque for the
-legacy EUV/SXR occultation check. Spherical EUV/SXR and white-light synthesis use the historical
-instrument-resolution projection: cells are sub-sampled in spherical coordinates, mapped to the
-image plane, and distributed with the corresponding instrument PSF. A native spherical
+For spherical and Yin–Yang images, `R_opt_thick` sets the radius of an opaque
+sphere centered on the Sun. This applies to EUV (thin and thick), white light
+and, on ordinary spherical grids, SXR. A ray crossing the sphere sees only
+the plasma between the observer and the near surface. This geometric cut is
+independent of absorption in the plasma and of the LASCO disk.
+
+- Omit `R_opt_thick` or set it to `-1.d0` to use the inner radial face
+  `xprobmin1` in simulation units (default).
+- A positive value is in physical solar radii. Use `1.d0` to reproduce
+  the previous photospheric cutoff. A value larger than the inner radius
+  also hides plasma inside the selected sphere.
+- Use `0.d0` to include both sides of the shell even on the central ray.
+  Other negative values are invalid.
+
+The unmodeled cavity emits nothing. Changing this radius leaves the solar
+radius in the Thomson scattering kernel unchanged. Cartesian images and
+`synoptic_mpi` maps do not use this option. See the
+[Yin–Yang image examples](../tests/yinyang/radiation/README.md).
+
+For Yin–Yang AIA EUV and white-light images only, use the following options.
+
+- `radsyn_fov_rsun` gives the four pixel-edge bounds xmin, xmax, ymin, ymax
+  in solar radii. The default square covers the outer sphere.
+- `radsyn_npix` sets the two pixel counts. When omitted, the instrument or
+  data resolution sets the spacing and the field of view expands to fit
+  whole pixels. Explicit counts take precedence over both resolutions.
+- For optically thick EUV, `radsyn_thick_scheme='foreground'` attenuates each
+  segment by the optical depth in front of it. Use `'constant_source'` to
+  include self-absorption within each segment as well.
+
+On ordinary spherical grids, the legacy EUV/SXR and white-light projector
+subsamples cells, checks visibility at each subcell center, projects the
+visible emission onto the image plane and applies the instrument PSF. A native spherical
 ray/mesh-intersection path is available with `ray_method='spherical'` for spherical
 EUV images at instrument resolution or dat resolution. It constructs ordered ray segments from
 `r/theta/phi` cell faces and integrates either thin emissivity or front-to-back thick EUV transfer
@@ -1395,6 +1424,9 @@ thin transfer and labels the output variable 'pseudo_current'.
       radsyn_segment_memory_mb= DOUBLE
       radsyn_segment_comm_factor= INTEGER
       radsyn_verbose= LOGICAL
+      radsyn_fov_rsun(1:4)= DOUBLE
+      radsyn_npix(1:2)= INTEGER
+      radsyn_thick_scheme= 'foreground' | 'constant_source'
       spectrum_wl= 1354 | 263 | 264| 192 | 255
       spectrum_window_min= DOUBLE
       spectrum_window_max= DOUBLE

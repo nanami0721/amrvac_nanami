@@ -1,0 +1,21 @@
+&filelist
+  convert=T
+  autoconvert=F
+  firstprocess=F
+  convert_type='synoptic_mpi'
+  restart_from_file='shell_{patch}0000.dat'
+/
+&synopticlist
+  map_mode='both'
+  map_prefix='synoptic_'
+  map_radii=1.75d0,2.50d0
+  map_radius_unit='Rsun'
+  map_variables='rho','ne','nH','vr','vtheta','vphi','T','pth','eint','Br','Btheta','Bphi','Bmag','beta','mass_flux'
+  map_nlon=36
+  map_nlat=18
+  map_observer_lat=-5.56d0
+  map_nviews=72
+  map_npa=144
+  map_nrgf=T
+  map_median_window=0.d0
+/

@@ -1,7 +1,7 @@
 module mod_magnetic_topology
   use, intrinsic :: ieee_arithmetic, only: ieee_value,ieee_quiet_nan, &
        ieee_is_finite
-  use mod_global_parameters, only: ndim,npe,slab_uniform, &
+  use mod_global_parameters, only: ndim,npe,slab_uniform,yinyang_enabled, &
        xprobmin1,xprobmax1,global_time,ps,iwstart,nwgc,par_files
   {^IFTHREED
   use mod_global_parameters, only: xprobmin2,xprobmax2,xprobmin3,xprobmax3,domain_nx1,domain_nx2,domain_nx3
@@ -94,6 +94,7 @@ module mod_magnetic_topology
   double precision :: mt_rk45_tangent_rtol = trace_default_rk45_tangent_rtol
   integer :: mt_max_steps = -1
   double precision :: mt_max_steps_factor = 2.d0
+  double precision :: mt_yy_blend_cells = 2.d0
   double precision :: mt_b_min = -1.d0
   double precision :: mt_seed_coord = mt_unset_real
   double precision :: mt_seed_theta0 = mt_unset_real
@@ -217,7 +218,7 @@ contains
          mt_zmin,mt_zmax,mt_nx,mt_ny,mt_nz,mt_x0,mt_y0,mt_z0, &
          mt_s1min,mt_s1max,mt_n1,mt_s2min,mt_s2max,mt_n2, &
          mt_s3min,mt_s3max,mt_n3, &
-         mt_chunk_nz,mt_profile_spherical
+         mt_chunk_nz,mt_profile_spherical,mt_yy_blend_cells
 
     call mt_set_default_params()
     do n=1,size(files)
@@ -228,6 +229,8 @@ contains
     if (mt_step_control=='') then
       if (mt_lowercase(mt_trace_integrator)=='rk2') then
         mt_step_control='global_cell_fraction'
+      else if (yinyang_enabled.and.mt_lowercase(mt_trace_integrator)=='rk45_spherical') then
+        mt_step_control='cell_fraction'
       else
         mt_step_control='domain_fraction'
       endif
@@ -238,12 +241,18 @@ contains
 
   subroutine mt_run_topology_task()
     ! Dispatch the namelist-selected topology/QSL postprocessing task.
-    ! This backend is deliberately single-MPI-rank and OpenMP capable.
+    ! The original single-rank backend is kept separate from the paired-grid path.
     use mod_comm_lib, only: mpistop
     use mod_ghostcells_update, only: getbc
     character(len=mt_task_name_len) :: mode
     logical :: report_rk2,report_rk45
 
+    {^IFTHREED
+    if(yinyang_enabled) then
+      call mt_yinyang_task()
+      return
+    end if
+    }
     if (npe/=1) call mpistop(&
          'magnetic-topology conversion requires npe=1; use OpenMP threads')
     if (.not.mt_params_loaded) call mt_params_read(par_files)
@@ -300,8 +309,255 @@ contains
     call trace_rk45_stats_set_enabled(.false.)
   end subroutine mt_run_topology_task
 
+  {^IFTHREED
+  subroutine mt_yinyang_task()
+    use mod_global_parameters, only: convert,autoconvert,firstprocess,dpi,yy_world_rank,yy_world_size,ierrmpi
+    use mpi
+    use mod_yinyang_topology, only: yy_options,yy_cols,yy_topo_init,yy_topo_trace,yy_topo_close
+    type(yy_options) :: opt
+    character(len=mt_task_name_len) :: mode,surf,layout,suffix,vtu,csv,integrator
+    double precision,allocatable :: seeds(:,:),local(:,:),result(:,:)
+    double precision :: lo(3),hi(3),coord,theta0,phi0,alpha,raw(3)
+    integer :: n,n1,n2,n3,u,i,j,m,k,npart,batch,first,last,offset,idx,nd(3)
+    logical :: cloud,points
+    if(.not.convert.or.autoconvert.or.firstprocess) call mpistop('Yin-Yang topology needs offline unmodified input')
+    if(.not.mt_params_loaded) call mt_params_read(par_files)
+    mode=mt_lowercase(mt_mode)
+    surf=mt_lowercase(mt_seed_surface)
+    layout=mt_lowercase(mt_seed_layout)
+    integrator=mt_lowercase(mt_trace_integrator)
+    points=mode=='seed_products'
+    cloud=mode=='spherical_cloud_products'
+    if(.not.points.and..not.cloud.and.mode/='spherical_surface_products') &
+      call mpistop('Unsupported Yin-Yang topology mode')
+    call mt_require_requested_science(mt_compute_length,mt_compute_twist,mt_compute_q,mt_compute_qperp,mode)
+    if(integrator/='rk2'.and.integrator/='rk45_spherical') call mpistop('Use rk2 or rk45_spherical for Yin-Yang')
+    mt_vtk_detail=mt_lowercase(mt_vtk_detail)
+    if(mt_vtk_detail/='full'.and.mt_vtk_detail/='minimal') call mpistop('Invalid mt_vtk_detail')
+    opt%rk45=integrator=='rk45_spherical'
+    opt%twist=mt_compute_twist
+    opt%tangent=mt_compute_q.or.mt_compute_qperp
+    opt%steps=mt_max_steps
+    opt%factor=mt_max_steps_factor
+    opt%control=mt_lowercase(mt_step_control)
+    opt%cap=mt_dL
+    opt%floor=max(0.d0,mt_dL_min)
+    opt%frac=mt_step_fraction
+    opt%domain=mt_domain_fraction
+    if(opt%domain==mt_unset_real) opt%domain=0.25d0
+    opt%atol=mt_rk45_atol
+    opt%rtol=mt_rk45_rtol
+    opt%ttol=mt_rk45_tangent_rtol
+    opt%tfloor=mt_rk45_tangent_floor
+    opt%safety=mt_rk45_safety
+    opt%shrink=mt_rk45_min_shrink
+    opt%grow=mt_rk45_max_grow
+    opt%bmin=max(0.d0,mt_b_min)
+    opt%blend=mt_yy_blend_cells
+    select case(opt%control)
+    case('fixed')
+      if(opt%cap<=0) call mpistop('Fixed tracing requires positive mt_dL')
+    case('cell_fraction','domain_fraction','global_cell_fraction')
+    case default
+      call mpistop('Unsupported Yin-Yang topology step control')
+    end select
+    if(min(opt%frac,opt%factor,opt%domain,opt%blend,opt%ttol,opt%tfloor,opt%safety,opt%shrink)<=0.or. &
+       min(opt%rtol,opt%atol)<0.or.opt%atol+opt%rtol<=0.or.opt%grow<1.or.opt%shrink>=1.or.opt%safety>1) &
+      call mpistop('Invalid Yin-Yang topology step/tolerance or blend width')
+    select case(layout)
+    case('cell_centered','cell-centered','center','centered','endpoint','endpoints','boundary')
+    case default
+      call mpistop('Invalid seed layout')
+    end select
+    csv=''
+    n1=mt_n1
+    n2=mt_n2
+    n3=1
+    coord=mt_seed_coord
+    theta0=mt_seed_theta0
+    phi0=mt_seed_phi0
+    alpha=mt_seed_alpha
+    if(points) then
+      if(yy_world_rank==0) call mt_read_seed_file(trim(mt_seed_file),seeds,n1)
+      call MPI_Bcast(n1,1,MPI_INTEGER,0,MPI_COMM_WORLD,ierrmpi)
+      n2=1
+      suffix='_seed_products'
+    else
+      if(cloud) then
+        n3=mt_n3
+        lo=[xprobmin1,0.d0,0.d0]
+        hi=[xprobmax1,dpi,2*dpi]
+        suffix='_spherical_cloud_products'
+      else
+        if(surf=='') surf='rmin'
+        if(surf=='r_const') surf='rconst'
+        if(surf=='thetaconst') surf='theta_const'
+        if(surf=='phiconst') surf='phi_const'
+        if(surf=='radialplane') surf='radial_plane'
+        lo=0.d0
+        hi=0.d0
+        if(surf/='rmin'.and.surf/='radial_plane') call mt_require_real('mt_seed_coord',coord)
+        select case(surf)
+        case('rmin','rconst')
+          if(surf=='rmin') coord=xprobmin1
+          if(coord<xprobmin1.or.coord>xprobmax1) call mpistop('Sampling radius outside shell')
+          hi(1:2)=[dpi,2*dpi]
+        case('theta_const','phi_const','radial_plane')
+          lo(1)=xprobmin1
+          hi(1)=xprobmax1
+          hi(2)=merge(2*dpi,dpi,surf=='theta_const')
+          if(surf=='theta_const'.and.(coord<0.or.coord>dpi)) call mpistop('Invalid colatitude')
+          if(surf=='radial_plane') then
+            call mt_require_real('mt_seed_theta0',theta0)
+            call mt_require_real('mt_seed_phi0',phi0)
+            call mt_require_real('mt_seed_alpha',alpha)
+            if(theta0<=0.or.theta0>=dpi) call mpistop('Use nonpolar radial-plane reference')
+            lo(2)=-dpi/2
+            hi(2)=dpi/2
+          end if
+        case default
+          call mpistop('Unsupported Yin-Yang seed surface')
+        end select
+        suffix='_spherical_'//trim(surf)//'_products'
+      end if
+      raw=[mt_s1min,mt_s2min,mt_s3min]
+      where(raw/=mt_unset_real) lo=raw
+      raw=[mt_s1max,mt_s2max,mt_s3max]
+      where(raw/=mt_unset_real) hi=raw
+      if(any(hi<lo).or.min(n1,n2,n3)<1) call mpistop('Invalid Yin-Yang seed bounds or sample counts')
+      if(dble(n1)*n2*n3>huge(n)/4) call mpistop('Too many topology points')
+      if(yy_world_rank==0.and..not.cloud) call mt_build_spherical_surface_seeds(surf,coord,lo(1),hi(1),n1, &
+        lo(2),hi(2),n2,layout,theta0,phi0,alpha,seeds)
+    end if
+    call mt_resolve_output_file(mode,'.vtu',trim(suffix)//'.vtu',vtu)
+    if(mt_write_csv.and..not.cloud) call mt_resolve_prefix_file(trim(suffix)//'.csv',csv,'CSV requires mt_output_prefix')
+    if(csv==vtu) call mpistop('Use different VTU and CSV filenames')
+    n=n1*n2*n3
+    nd=[n1,n2,n3]
+    ! Each rank owns a disjoint seed subset. Reduce one batch at a time.
+    batch=min(8192,n)
+    npart=n
+    ! Clouds can be streamed as independent VTU pieces. Surface quads need the full grid.
+    if(cloud) npart=min(n,65536)
+    allocate(local(yy_cols,batch),result(yy_cols,merge(npart,batch,yy_world_rank==0)))
+    if(cloud.or.yy_world_rank/=0) allocate(seeds(npart,3))
+    call yy_topo_init(opt)
+    if(yy_world_rank==0) open(newunit=u,file=trim(vtu),status='replace',action='write')
+    do offset=0,n-1,npart
+      m=min(n-offset,npart)
+      if(cloud.and.yy_world_rank==0) then
+        do i=1,m
+          idx=offset+i-1
+          do j=1,3
+            seeds(i,j)=mt_seed_axis_coord(lo(j),hi(j),nd(j),mod(idx,nd(j))+1,layout)
+            idx=idx/nd(j)
+          end do
+        end do
+      end if
+      do j=1,3
+        call MPI_Bcast(seeds(:,j),m,MPI_DOUBLE_PRECISION,0,MPI_COMM_WORLD,ierrmpi)
+      end do
+      do first=1,m,batch
+        last=min(first+batch-1,m)
+        local=0.d0
+        do i=first+yy_world_rank,last,yy_world_size
+          raw=seeds(i,:)
+          call yy_topo_trace(raw,local(:,i-first+1))
+        end do
+        k=merge(first,1,yy_world_rank==0)
+        call MPI_Reduce(local,result(1,k),yy_cols*(last-first+1),MPI_DOUBLE_PRECISION,MPI_SUM,0,MPI_COMM_WORLD,ierrmpi)
+      end do
+      if(yy_world_rank==0) call mt_write_yy_piece(u,csv,result(:,1:m),n1,merge(1,n2,cloud),offset==0,offset+m==n)
+    end do
+    if(yy_world_rank==0) close(u)
+    call yy_topo_close()
+  end subroutine mt_yinyang_task
+
+  subroutine mt_write_yy_piece(u,csv,data,n1,n2,first,last)
+    use mod_yinyang_topology, only: yy_cols,yy_names
+    integer,intent(in) :: u,n1,n2
+    double precision,intent(in) :: data(:,:)
+    character(*),intent(in) :: csv
+    logical,intent(in) :: first,last
+    integer :: i,j,n,nc,ios,c
+    logical :: keep(yy_cols),full,quad
+    double precision :: xyz(3)
+    full=mt_vtk_detail_is_full()
+    n=size(data,2)
+    quad=n1>1.and.n2>1
+    nc=merge((n1-1)*(n2-1),n,quad)
+    if(first) then
+      call mt_write_vtu_file_header(u,n,nc)
+    else
+      write(u,'(a,i0,a,i0,a)') '<Piece NumberOfPoints="',n,'" NumberOfCells="',nc,'">'
+    end if
+    ! CSV and full VTU include the diagnostics for each requested product.
+    keep=.true.
+    do j=1,yy_cols
+      select case(yy_names(j))
+      case('twist_total','valid_twist','twist_backward','twist_forward')
+        keep(j)=mt_compute_twist
+      case('logQ','valid_Q','status_Q','q')
+        keep(j)=mt_compute_q
+      case('logQperp','valid_Qperp','status_Qperp','qperp')
+        keep(j)=mt_compute_qperp
+      end select
+    end do
+    if(len_trim(csv)>0) then
+      open(newunit=c,file=trim(csv),status='replace',action='write')
+      write(c,'(a)',advance='no') 'i,j'
+      do j=1,yy_cols
+        if(keep(j)) write(c,'(a)',advance='no') ','//trim(yy_names(j))
+      end do
+      write(c,*)
+      do i=1,n
+        write(c,'(i0,",",i0,",",*(es25.16e3,:,","))') mod(i-1,n1)+1,(i-1)/n1+1,pack(data(:,i),keep)
+      end do
+      close(c)
+    end if
+    if(.not.full) then
+      keep=.false.
+      keep(4:7)=[mt_compute_length,mt_compute_twist,mt_compute_q,mt_compute_qperp]
+    end if
+    write(u,'(a)') '<PointData>'
+    ios=0
+    do j=1,yy_cols
+      if(.not.keep(j)) cycle
+      select case(j)
+      case(8:20,32,36)
+        call mt_write_vtu_int_array_start(u,trim(yy_names(j)),ios)
+        write(u,'(12(i0,1x))') nint(data(j,:))
+      case default
+        call mt_write_vtu_float_array_start(u,trim(yy_names(j)),ios)
+        write(u,'(4(es25.16e3,1x))') data(j,:)
+      end select
+      call mt_write_vtu_data_array_end(u,ios)
+    end do
+    write(u,'(a)') '</PointData><Points>'
+    write(u,'(a)') '<DataArray type="Float64" NumberOfComponents="3" format="ascii">'
+    do i=1,n
+      call mt_vtu_point_from_coord(data(1:3,i),xyz)
+      write(u,'(3(es25.16e3,1x))') xyz
+    end do
+    write(u,'(a)') '</DataArray></Points>'
+    if(quad) then
+      call mt_write_vtu_quad_cells(u,n1,n2,ios)
+    else
+      call mt_write_vtu_vertex_cells(u,n,ios)
+    end if
+    if(last) then
+      call mt_write_vtu_file_footer(u,ios)
+    else
+      write(u,'(a)') '</Piece>'
+    end if
+    if(ios/=0) call mpistop('Could not write Yin-Yang topology VTU')
+  end subroutine mt_write_yy_piece
+  }
+
+
   subroutine mt_set_default_params()
     mt_params_loaded=.false.
+    mt_yy_blend_cells=2.d0
     mt_mode=''
     mt_output_file=''
     mt_output_prefix=''
@@ -322,6 +578,15 @@ contains
     mt_rk45_max_grow=5.d0
     mt_rk45_tangent_floor=1.d0
     mt_rk45_tangent_rtol=trace_default_rk45_tangent_rtol
+    ! A trilinear reconstructed field is continuous, but its derivative
+    ! jumps at cell faces. Resolve these jumps for tangent transport.
+    if(yinyang_enabled) then
+      mt_seed_layout='cell_centered'
+      mt_trace_integrator='rk45_spherical'
+      mt_rk45_atol=1.d-13
+      mt_rk45_rtol=1.d-12
+      mt_rk45_tangent_rtol=1.d-9
+    end if
     mt_max_steps=-1
     mt_max_steps_factor=2.d0
     mt_b_min=-1.d0
@@ -4842,8 +5107,8 @@ contains
     status=1
     {^IFTHREED
     if (radius<xprobmin1 .or. radius>xprobmax1) return
-    if (theta0<xprobmin2 .or. theta0>xprobmax2) return
-    if (phi0<xprobmin3 .or. phi0>xprobmax3) return
+    if (.not.yinyang_enabled.and.(theta0<xprobmin2 .or. theta0>xprobmax2)) return
+    if (.not.yinyang_enabled.and.(phi0<xprobmin3 .or. phi0>xprobmax3)) return
 
     sin_theta0=dsin(theta0)
     cos_theta0=dcos(theta0)
@@ -4865,9 +5130,10 @@ contains
 
     theta=dacos(max(-1.d0,min(1.d0,nhat(3))))
     phi=datan2(nhat(2),nhat(1))
-    if (theta<xprobmin2 .or. theta>xprobmax2) return
-    if (phi<xprobmin3 .or. phi>xprobmax3) return
+    if (.not.yinyang_enabled.and.(theta<xprobmin2 .or. theta>xprobmax2)) return
+    if (.not.yinyang_enabled.and.(phi<xprobmin3 .or. phi>xprobmax3)) return
 
+    if(yinyang_enabled) phi=modulo(phi,2.d0*acos(-1.d0))
     seed(1)=radius
     seed(2)=theta
     seed(3)=phi
@@ -7912,7 +8178,7 @@ contains
     double precision :: r,theta,phi,sin_theta
 
     point_xyz=0.d0
-    if (geo_coordinate==geo_spherical .and. ndim==3) then
+    if ((geo_coordinate==geo_spherical.or.yinyang_enabled) .and. ndim==3) then
       {^IFTHREED
       r=coord(1)
       theta=coord(2)

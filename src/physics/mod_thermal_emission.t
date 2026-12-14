@@ -441,7 +441,7 @@ module mod_thermal_emission
       sph_use_dda=.false.
       select case(trim(ray_method))
       case('auto','')
-        if (datatype=='image_euv' .and. coordinate==spherical) then
+        if (coordinate==yinyang.or.(datatype=='image_euv'.and.coordinate==spherical)) then
           ray_method_active='spherical'
           sph_use_dda=.true.
         else if (datatype=='image_euv' .and. dat_resolution .and. slab) then
@@ -483,6 +483,40 @@ module mod_thermal_emission
       endif
       if (radsyn_segment_comm_factor<1) then
         call mpistop("radsyn_segment_comm_factor must be positive")
+      endif
+
+      if (coordinate==spherical.or.coordinate==yinyang) then
+        if (R_opt_thick/=R_opt_thick_auto.and.R_opt_thick<zero) &
+          call mpistop('R_opt_thick must be -1 (inner radius), zero or positive in solar radii')
+      endif
+
+      if (coordinate==yinyang) then
+        if(.not.convert.or.autoconvert) call mpistop('Yin-Yang radiation requires offline convert')
+        if(ray_method_active/='spherical') call mpistop('Yin-Yang requires auto, sph_dda or sph_intersection')
+        if(instrument_resolution_factor<=zero) call mpistop('instrument_resolution_factor must be positive')
+        if(any(radsyn_npix/=0).and.any(radsyn_npix<=0)) call mpistop('specify both positive radsyn_npix')
+        if(any(radsyn_fov_rsun/=zero).and.(radsyn_fov_rsun(1)>=radsyn_fov_rsun(2).or. &
+           radsyn_fov_rsun(3)>=radsyn_fov_rsun(4))) call mpistop('bad radsyn_fov_rsun bounds')
+        if(radsyn_thick_scheme/='foreground'.and.radsyn_thick_scheme/='constant_source') &
+          call mpistop('unknown radsyn_thick_scheme')
+        {^IFTHREED
+        if(xprobmin2>dpi/4+1.d-12.or.xprobmax2<3*dpi/4-1.d-12.or. &
+           xprobmin3> -3*dpi/4+1.d-12.or.xprobmax3<3*dpi/4-1.d-12.or. &
+           xprobmin3< -dpi.or.xprobmax3>dpi) call mpistop('Yin-Yang charts do not cover the imaging seam')
+        }
+        select case(datatype)
+        case('image_euv')
+          if(emission_model/='auto'.and.emission_model/='euv_aia') call mpistop('Yin-Yang supports AIA only for EUV')
+          if(.not.any(wavelength==[94,131,171,193,211,304,335])) call mpistop('unsupported Yin-Yang AIA channel')
+        case('image_whitelight')
+          if(radiation_transfer/='thin'.or.(emission_model/='auto'.and.emission_model/='white_light')) &
+            call mpistop('Yin-Yang white light requires thin Thomson scattering')
+        case default
+          call mpistop('Yin-Yang supports only AIA and white-light images')
+        end select
+        return
+      else if(any(radsyn_npix/=0).or.any(radsyn_fov_rsun/=zero).or.radsyn_thick_scheme/='foreground') then
+        call mpistop('radsyn_npix, radsyn_fov_rsun and constant_source require Yin-Yang')
       endif
 
       if (instrument_postprocess) then
@@ -2095,6 +2129,10 @@ module mod_thermal_emission
       t0=MPI_WTIME()
       datatype='image_euv'
       call check_synthetic_emission_options(datatype)
+      if(coordinate==yinyang) then
+        call yy_image(qunit,datatype,fl)
+        return
+      end if
       call get_line_info(wavelength,ion,mass,logTe,lineCent,spaceRsl,wlRsl,sigma_PSF,wslit)
 
       if (mype==0) then
@@ -2242,6 +2280,13 @@ module mod_thermal_emission
       character(20) :: datatype
       double precision :: LASCO_rsl
 
+      datatype='image_whitelight'
+      call check_synthetic_emission_options(datatype)
+      if(coordinate==yinyang) then
+        call yy_image(qunit,datatype,fl)
+        return
+      end if
+
       if (mype==0) print *, '###################################################'
 
       if (whitelight_instrument=='LASCO/C1') then
@@ -2260,9 +2305,6 @@ module mod_thermal_emission
       if (mype==0) write(*,'(a,f5.1,a,f5.1,a,f5.1,a,f5.1,a)') ' Pixel: ',LASCO_rsl*0.725,' Mm x ',LASCO_rsl*0.725, ' Mm  (', &
                                                                 LASCO_rsl, ' arcsec x ', LASCO_rsl, ' arcsec) '
       if (mype==0) print *, 'Unit of white light flux: average Sun brightness'
-
-      datatype='image_whitelight'
-      call check_synthetic_emission_options(datatype)
 
       if (mype==0) then
         if (activate_unit_arcsec) then
@@ -4676,23 +4718,38 @@ module mod_thermal_emission
       inside=ix1>0 .and. ix2>0 .and. ix3>0
     end subroutine sph_locate_cell
 
-    logical function sph_segment_visible(pos,ximg1,ximg2) result(visible)
-      use mod_constants
-      double precision, intent(in) :: pos(1:3),ximg1,ximg2
-
-      double precision :: dotp,rc,rthick,rloc
-
-      rthick=R_opt_thick*const_Rsun/unit_length
-      rc=sqrt(ximg1**2+ximg2**2)
-      rloc=sqrt(sum(pos**2))
-      call dot_product_loc(vec_LOS,pos,dotp)
-      visible=.true.
-      if (dotp>=zero) then
-        if (rc<=rthick) visible=.false.
+    ! Resolve after the geometry and simulation units are known. Keep the
+    ! automatic surface exactly on the inner face, even for non-solar units.
+    pure double precision function opaque_radius() result(radius)
+      if (R_opt_thick==R_opt_thick_auto) then
+        radius=xprobmin1
       else
-        if (rloc<=rthick) visible=.false.
+        radius=R_opt_thick*(const_Rsun/(unit_length*merge(100.d0,one,SI_unit)))
       endif
-    end function sph_segment_visible
+    end function opaque_radius
+
+    ! t increases away from the observer, with t=0 in the plane of the sky.
+    ! Clip at the near surface even when it cuts through a radial cell.
+    pure double precision function sph_ray_end(ximg1,ximg2) result(t_end)
+      double precision, intent(in) :: ximg1,ximg2
+      double precision :: b2,r2
+
+      b2=ximg1**2+ximg2**2
+      r2=opaque_radius()**2
+      t_end=huge(one)
+      if (b2<r2) t_end=-sqrt(r2-b2)
+    end function sph_ray_end
+
+    ! Legacy projected subcells use the same sphere before PSF spreading.
+    logical function sph_subcell_visible(x_sph,impact,radius) result(visible)
+      double precision, intent(in) :: x_sph(3),impact,radius
+      double precision :: pos(3)
+
+      visible=impact>=radius
+      if (visible.or.x_sph(1)<=radius) return
+      call spherical_to_cartesian(x_sph,pos)
+      visible=dot_product(vec_LOS,pos)<zero
+    end function sph_subcell_visible
 
     subroutine sph_block_pixel_range(rface,thetaface,phiface,ixO^L,nXI1,nXI2,xI1,xI2,dxI,&
                                      ixPmin1,ixPmax1,ixPmin2,ixPmax2,has_pixels)
@@ -4755,7 +4812,7 @@ module mod_thermal_emission
 
       integer :: nt,capacity,i,ix^D
       double precision, allocatable :: tvals(:)
-      double precision :: posMid(1:3),ds_cm,tMid,t0,t1
+      double precision :: posMid(1:3),ds_cm,tMid,t0,t1,t_end
       logical :: inside
 
       nt=0
@@ -4774,14 +4831,15 @@ module mod_thermal_emission
         return
       endif
       call sph_sort_unique_t(tvals,nt)
+      t_end=sph_ray_end(ximg1,ximg2)
 
       do i=1,nt-1
         t0=tvals(i)
-        t1=tvals(i+1)
+        if (t0>=t_end) exit
+        t1=min(tvals(i+1),t_end)
         if (t1<=t0) cycle
         tMid=half*(t0+t1)
         posMid=ray_origin+tMid*vec_LOS
-        if (.not. sph_segment_visible(posMid,ximg1,ximg2)) cycle
         call sph_locate_cell(posMid,rface,thetaface,phiface,ixO^L,ix1,ix2,ix3,inside)
         if (.not. inside) cycle
         ds_cm=(t1-t0)*unit_length
@@ -4796,8 +4854,6 @@ module mod_thermal_emission
                                                      rface,thetaface,phiface,rface2,&
                                                      theta_cos,phi_sin,phi_cos,&
                                                      segments,nseg,capacity)
-      use mod_constants, only: const_Rsun
-
       integer, intent(in) :: ixI^L,ixO^L,pixel_id
       double precision, intent(in) :: source(ixI^S),opacity(ixI^S)
       double precision, intent(in) :: ray_origin(1:3),ximg1,ximg2
@@ -4813,15 +4869,13 @@ module mod_thermal_emission
                                 (ixOmax3-ixOmin3+2))
       double precision :: posMid(1:3),ds_cm,tMid,t0,t1,jds,kds
       double precision :: dir2,origin2,odotd,aa,bb,cc,disc,root,cth2
-      double precision :: denom,numer,r2,mu,phi,dotp,rthick2,rc2
+      double precision :: denom,numer,r2,mu,phi,t_end
       logical :: inside
 
       nt=0
       dir2=sum(vec_LOS**2)
       origin2=sum(ray_origin**2)
       odotd=sum(ray_origin*vec_LOS)
-      rthick2=(R_opt_thick*const_Rsun/unit_length)**2
-      rc2=ximg1**2+ximg2**2
 
       do ix1=ixOmin1,ixOmax1+1
         aa=dir2
@@ -4864,20 +4918,16 @@ module mod_thermal_emission
       enddo
       if (nt<2) return
       call sph_sort_unique_t(tvals,nt)
+      t_end=sph_ray_end(ximg1,ximg2)
 
       do i=1,nt-1
         t0=tvals(i)
-        t1=tvals(i+1)
+        if (t0>=t_end) exit
+        t1=min(tvals(i+1),t_end)
         if (t1<=t0) cycle
         tMid=half*(t0+t1)
         posMid=ray_origin+tMid*vec_LOS
         r2=sum(posMid**2)
-        dotp=sum(vec_LOS*posMid)
-        if (dotp>=zero) then
-          if (rc2<=rthick2) cycle
-        else
-          if (r2<=rthick2) cycle
-        endif
 
         ix1=sph_locate_index(r2,rface2,ixOmin1,ixOmax1)
         if (r2>zero) then
@@ -5038,29 +5088,27 @@ module mod_thermal_emission
     end subroutine sph_next_cell_exit
 
     subroutine collect_EUV_sph_dda_interval(ixI^L,ixO^L,source,opacity,pixel_id,&
-                                            ray_origin,ximg1,ximg2,rface2,theta_cos,phiface,&
+                                            ray_origin,rface2,theta_cos,phiface,&
                                             phi_sin,phi_cos,&
-                                            t_enter,t_exit,segments,nseg,capacity,ok)
-      use mod_constants, only: const_Rsun
-
+                                            t_enter,t_exit,t_stop,segments,nseg,capacity,ok)
       integer, intent(in) :: ixI^L,ixO^L,pixel_id
       double precision, intent(in) :: source(ixI^S),opacity(ixI^S)
-      double precision, intent(in) :: ray_origin(1:3),ximg1,ximg2
+      double precision, intent(in) :: ray_origin(1:3)
       double precision, intent(in) :: rface2(ixOmin1:ixOmax1+1),theta_cos(ixOmin2:ixOmax2+1),&
                                       phiface(ixOmin3:ixOmax3+1)
       double precision, intent(in) :: phi_sin(ixOmin3:ixOmax3+1),phi_cos(ixOmin3:ixOmax3+1)
-      double precision, intent(in) :: t_enter,t_exit
+      double precision, intent(in) :: t_enter,t_exit,t_stop
       double precision, allocatable, intent(inout) :: segments(:,:)
       integer, intent(inout) :: nseg,capacity
       logical, intent(out) :: ok
 
       integer :: ix^D,nstep,maxSteps
       double precision :: tNow,tNext,tEnd,tMid,epsRay,ds_cm,jds,kds
-      double precision :: pos(1:3),r2,dotp,rthick2,rc2
+      double precision :: pos(1:3)
       logical :: inside,found
 
       ok=.true.
-      if (t_exit<=t_enter) return
+      if (t_stop<=t_enter) return
       epsRay=max(1.d-12,1.d-10*max(one,abs(t_exit-t_enter)))
       pos=ray_origin+(t_enter+epsRay)*vec_LOS
       call sph_locate_cell_fast(pos,rface2,theta_cos,phiface,ixO^L,ix1,ix2,ix3,inside)
@@ -5069,36 +5117,28 @@ module mod_thermal_emission
         return
       endif
 
-      rthick2=(R_opt_thick*const_Rsun/unit_length)**2
-      rc2=ximg1**2+ximg2**2
       tNow=t_enter
       nstep=0
       maxSteps=8*((ixOmax1-ixOmin1+1)+(ixOmax2-ixOmin2+1)+(ixOmax3-ixOmin3+1)+3)
 
-      do while (tNow<t_exit-epsRay)
+      do while (tNow<t_stop-epsRay)
         call sph_next_cell_exit(ray_origin,rface2,theta_cos,phiface,phi_sin,phi_cos,ixO^L,&
                                 ix1,ix2,ix3,tNow,t_exit,epsRay,tNext,found)
         if (.not. found) then
           ok=.false.
           return
         endif
-        tEnd=min(tNext,t_exit)
+        tEnd=min(tNext,t_stop)
         if (tEnd>tNow) then
           tMid=half*(tNow+tEnd)
-          pos=ray_origin+tMid*vec_LOS
-          r2=sum(pos**2)
-          dotp=sum(vec_LOS*pos)
-          if (.not. ((dotp>=zero .and. rc2<=rthick2) .or. &
-                     (dotp<zero .and. r2<=rthick2))) then
-            ds_cm=(tEnd-tNow)*unit_length
-            if (SI_unit) ds_cm=ds_cm*1.d2
-            jds=max(zero,source(ix^D))*ds_cm
-            kds=max(zero,opacity(ix^D))*ds_cm
-            call append_cart_dda_segment(segments,nseg,capacity,pixel_id,tMid,jds,kds,zero)
-          endif
+          ds_cm=(tEnd-tNow)*unit_length
+          if (SI_unit) ds_cm=ds_cm*1.d2
+          jds=max(zero,source(ix^D))*ds_cm
+          kds=max(zero,opacity(ix^D))*ds_cm
+          call append_cart_dda_segment(segments,nseg,capacity,pixel_id,tMid,jds,kds,zero)
         endif
         tNow=tEnd
-        if (tNow>=t_exit-epsRay) exit
+        if (tNow>=t_stop-epsRay) exit
         pos=ray_origin+(tNow+epsRay)*vec_LOS
         call sph_locate_cell_fast(pos,rface2,theta_cos,phiface,ixO^L,ix1,ix2,ix3,inside)
         if (.not. inside) then
@@ -5130,7 +5170,7 @@ module mod_thermal_emission
       logical, intent(out) :: fallback
 
       integer :: nt,i,nsegStart,ix^D
-      double precision :: tvals(12),posMid(1:3),t0,t1,tMid
+      double precision :: tvals(12),posMid(1:3),t0,t1,tMid,t_end
       double precision :: dir2,origin2,odotd,aa,bb,cc,disc,root,cth2,denom,numer
       logical :: inside,ok
 
@@ -5183,18 +5223,20 @@ module mod_thermal_emission
 
       if (nt<2) return
       call sph_sort_unique_t(tvals,nt)
+      t_end=sph_ray_end(ximg1,ximg2)
 
       do i=1,nt-1
         t0=tvals(i)
-        t1=tvals(i+1)
+        if (t0>=t_end) exit
+        t1=min(tvals(i+1),t_end)
         if (t1<=t0) cycle
         tMid=half*(t0+t1)
         posMid=ray_origin+tMid*vec_LOS
         call sph_locate_cell_fast(posMid,rface2,theta_cos,phiface,ixO^L,ix1,ix2,ix3,inside)
         if (.not. inside) cycle
         call collect_EUV_sph_dda_interval(ixI^L,ixO^L,source,opacity,pixel_id,&
-             ray_origin,ximg1,ximg2,rface2,theta_cos,phiface,phi_sin,phi_cos,&
-             t0,t1,segments,nseg,capacity,ok)
+             ray_origin,rface2,theta_cos,phiface,phi_sin,phi_cos,&
+             t0,tvals(i+1),t1,segments,nseg,capacity,ok)
         if (.not. ok) then
           nseg=nsegStart
           fallback=.true.
@@ -5683,6 +5725,378 @@ module mod_thermal_emission
       endif
     end subroutine get_sph_intersection_image_bounds
 
+    ! Route a complete line of sight to one world rank. Only the owner
+    ! attenuates the ordered segments. Local patch roots never write images.
+    subroutine yy_ordered_transfer(seg,ns,limit,comm_limit,values,retry)
+      integer,intent(in) :: ns,limit,comm_limit
+      double precision,intent(in) :: seg(:,:)
+      double precision,intent(inout) :: values(:,:)
+      logical,intent(out) :: retry
+      integer :: nr,i,j,k,p,q,total,nround,round,offset,hi,nproc
+      integer,allocatable :: sc(:),rc(:),sd(:),rd(:),pos(:),countsend(:),countrecv(:),start(:)
+      integer,allocatable :: idx(:),first(:),cursor(:)
+      double precision,allocatable :: send(:,:),recv(:,:)
+      double precision :: tau,dtau,fac
+      logical :: exact
+
+      nproc=yy_world_size
+      allocate(sc(nproc),rc(nproc),sd(nproc),rd(nproc),pos(nproc),countsend(nproc),countrecv(nproc),start(nproc))
+      sc=0
+      do i=1,min(ns,limit)
+        p=1+mod(int(seg(1,i))-1,nproc)
+        sc(p)=sc(p)+1
+      end do
+      call MPI_ALLTOALL(sc,1,MPI_INTEGER,rc,1,MPI_INTEGER,MPI_COMM_WORLD,ierrmpi)
+      total=sum(rc)
+      nr=(ns-1)/comm_limit+1
+      if(max(total,ns)>limit) nr=huge(1)
+      call MPI_ALLREDUCE(nr,nround,1,MPI_INTEGER,MPI_MAX,MPI_COMM_WORLD,ierrmpi)
+      retry=nround==huge(1)
+      if(retry) return
+      sd(1)=0
+      rd(1)=0
+      do i=2,nproc
+        sd(i)=sd(i-1)+sc(i-1)
+        rd(i)=rd(i-1)+rc(i-1)
+      end do
+      allocate(send(4,max(1,ns)),recv(4,max(1,total)))
+      pos=sd
+      do i=1,ns
+        p=1+mod(int(seg(1,i))-1,nproc)
+        pos(p)=pos(p)+1
+        send(:,pos(p))=seg(:,i)
+      end do
+      do round=1,nround
+        offset=(round-1)*comm_limit
+        hi=min(ns,offset+comm_limit)
+        start=max(sd,offset)
+        countsend=max(0,min(sd+sc,hi)-start)
+        where(countsend==0) start=0
+        if(nround==1) then
+          countrecv=rc
+        else
+          call MPI_ALLTOALL(countsend,1,MPI_INTEGER,countrecv,1,MPI_INTEGER,MPI_COMM_WORLD,ierrmpi)
+        end if
+        call MPI_ALLTOALLV(send,4*countsend,4*start,MPI_DOUBLE_PRECISION, &
+             recv,4*countrecv,4*rd,MPI_DOUBLE_PRECISION,MPI_COMM_WORLD,ierrmpi)
+        rd=rd+countrecv
+      end do
+
+      ! Counting sort by detector pixel, followed by increasing observer distance.
+      allocate(first(size(values,2)+1),cursor(size(values,2)),idx(total))
+      first=0
+      first(1)=1
+      do i=1,total
+        p=int(recv(1,i))
+        first(p+1)=first(p+1)+1
+      end do
+      do p=1,size(values,2)
+        first(p+1)=first(p+1)+first(p)
+        cursor(p)=first(p)
+      end do
+      do i=1,total
+        p=int(recv(1,i))
+        idx(cursor(p))=i
+        cursor(p)=cursor(p)+1
+      end do
+      exact=radsyn_thick_scheme=='constant_source'
+      do p=yy_world_rank+1,size(values,2),nproc
+        q=first(p)
+        k=first(p+1)-1
+        if(k<q) cycle
+        call sort_segment_indices_near_to_far(recv,idx(q:k),k-q+1)
+        tau=zero
+        do i=q,k
+          j=idx(i)
+          dtau=recv(4,j)
+          fac=transfer_attenuation(tau)
+          if(exact) then
+            if(dtau<1.d-4) then
+              fac=fac*(one+dtau*(-half+dtau*(one/6-dtau/24)))
+            else
+              fac=fac*(one-transfer_attenuation(dtau))/dtau
+            end if
+          end if
+          values(1,p)=values(1,p)+recv(3,j)*fac
+          values(3,p)=values(3,p)+recv(3,j)
+          tau=tau+dtau
+        end do
+        values(2,p)=tau
+      end do
+    end subroutine yy_ordered_transfer
+
+    subroutine yy_cache_leaf(c,g,axes,origin,step,dims,white,thick,fl)
+      use mod_yinyang_rays, only: yy_project
+      use mod_eos, only: eos
+      type(radsyn_euv_cache),intent(out) :: c
+      integer,intent(in) :: g,dims(2)
+      double precision,intent(in) :: axes(3,2),origin(2),step(2)
+      logical,intent(in) :: white,thick
+      type(te_fluid),intent(in) :: fl
+      double precision :: lo(2),hi(2)
+      double precision,allocatable :: work(:,:,:),hydrogen(:,:,:)
+      integer :: ixI^L,ixO^L
+      ^D&ixImin^D=ixglo^D\
+      ^D&ixImax^D=ixghi^D\
+      ^D&ixOmin^D=ixmlo^D\
+      ^D&ixOmax^D=ixmhi^D\
+      c%igrid=g
+      call build_sph_intersection_faces(ixI^L,ixO^L,ps(g)%x,ps(g)%dx(ixI^S,1:3),c%rface,c%thetaface,c%phiface)
+      call yy_project(c%rface,c%thetaface,c%phiface,axes,lo,hi)
+      lo=max(zero,min(dble(dims),(lo-origin)/step))
+      hi=max(zero,min(dble(dims),(hi-origin)/step))
+      c%ixPmin1=max(1,ceiling(lo(1)+half))
+      c%ixPmin2=max(1,ceiling(lo(2)+half))
+      c%ixPmax1=min(dims(1),floor(hi(1)+half))
+      c%ixPmax2=min(dims(2),floor(hi(2)+half))
+      c%has_pixels=c%ixPmin1<=c%ixPmax1.and.c%ixPmin2<=c%ixPmax2
+      if(.not.c%has_pixels) return
+      c%theta_cos=cos(c%thetaface)
+      c%phi_sin=sin(c%phiface)
+      c%phi_cos=cos(c%phiface)
+      block=>ps(g)
+      allocate(work(ixI^S))
+      if(white) then
+        allocate(hydrogen(ixI^S))
+        call eos%get_ne_nH(ixI^L,ixO^L,ps(g)%w,ps(g)%x,work,hydrogen)
+        work(ixO^S)=work(ixO^S)*unit_numberdensity*merge(1.d-6,one,SI_unit)
+      else
+        call get_EUV(wavelength,ixI^L,ixO^L,ps(g)%w,ps(g)%x,fl,work)
+        work(ixO^S)=work(ixO^S)/instrument_resolution_factor**2
+      end if
+      c%source=max(zero,work(ixO^S))
+      if(thick) then
+        call get_EUV_HHe_opacity(wavelength,ixI^L,ixO^L,ps(g)%w,ps(g)%x,fl,work)
+        c%opacity=max(zero,work(ixO^S))
+      end if
+    end subroutine yy_cache_leaf
+
+    ! Integrate the varying Thomson kernel at two Gauss points per cell.
+    subroutine yy_thomson(a,b,impact,ne,length_cm,val)
+      double precision,intent(in) :: a,b,impact,ne,length_cm
+      double precision,intent(inout) :: val(:)
+      double precision :: ra,pa,pb,pc,pd,tb,pol,t
+      integer :: j
+      do j=-1,1,2
+        t=half*(a+b+j*(b-a)/sqrt(3.d0))
+        ra=sqrt(impact**2+t**2)
+        call get_Thomson_parameters(ra*length_cm/unit_length,pa,pb,pc,pd)
+        call get_whitelight_Thomson(ra,impact,ne,pa,pb,pc,pd,tb,pol)
+        val(1:2)=val(1:2)+[tb,pol]*(half*(b-a)*length_cm)
+      end do
+    end subroutine yy_thomson
+
+    ! Separable pixel-integrated Gaussian on the selected detector grid.
+    ! The scene beyond an explicitly cropped detector is zero padded.
+    subroutine yy_psf(frame,sigma)
+      double precision,intent(inout) :: frame(:,:)
+      double precision,intent(in) :: sigma(2)
+      double precision,allocatable :: temp(:,:),kernel(:)
+      integer :: axis,n,j,lo,hi,nx,ny
+      nx=size(frame,1)
+      ny=size(frame,2)
+      allocate(temp(nx,ny))
+      do axis=1,2
+        n=min(size(frame,axis)-1,ceiling(5*sigma(axis)))
+        allocate(kernel(-n:n))
+        do j=-n,n
+          kernel(j)=half*(erf((j+half)/(sqrt(2.d0)*sigma(axis)))-erf((j-half)/(sqrt(2.d0)*sigma(axis))))
+        end do
+        temp=zero
+        do j=-n,n
+          lo=max(1,1-j)
+          hi=min(size(frame,axis),size(frame,axis)-j)
+          if(axis==1) then
+            temp(lo:hi,:)=temp(lo:hi,:)+kernel(j)*frame(lo+j:hi+j,:)
+          else
+            temp(:,lo:hi)=temp(:,lo:hi)+kernel(j)*frame(:,lo+j:hi+j)
+          end if
+        end do
+        frame=temp
+        deallocate(kernel)
+      end do
+    end subroutine yy_psf
+
+    subroutine yy_image(qunit,datatype,fl)
+      use mod_yinyang_rays, only: yy_local,yy_ray_cell,yy_ray_trace
+      integer,intent(in) :: qunit
+      character(20),intent(in) :: datatype
+      type(te_fluid),intent(in) :: fl
+      type(radsyn_euv_cache),allocatable :: cache(:)
+      type(yy_ray_cell),allocatable :: cells(:)
+      double precision,allocatable :: seg(:,:),local(:,:),result(:,:),frame(:,:,:),x(:),y(:),dx(:),dy(:)
+      double precision :: scale,rsun,arcsec,occult,opaque,pixel,sigma,bounds(4),origin(2),step(2),extent(2),axes(3,2)
+      double precision :: direction(3),ray(3),impact,s,ds,a,b,logte,wl0,spec,slit,initial_time
+      integer :: mass,dims(2),np,batch,limit,comm_limit,ns,first,last,n,nc,leaf,ix,iy,i,j,k,p,q,m,nwout,channels
+      integer :: fallbacks,total_fallbacks
+      logical :: white,thick,retry,fallback,blur
+      character(30) :: ion
+      initial_time=MPI_WTIME()
+      white=datatype=='image_whitelight'
+      thick=radiation_transfer=='thick'
+      scale=unit_length*merge(100.d0,one,SI_unit)
+      rsun=const_Rsun/scale
+      arcsec=7.25d7/scale
+      occult=zero
+      opaque=opaque_radius()
+      if(white) then
+        select case(whitelight_instrument)
+        case('LASCO/C1')
+          pixel=5.6d0
+          occult=1.1d0
+        case('LASCO/C2')
+          pixel=11.4d0
+          occult=2.d0
+        case('LASCO/C3')
+          pixel=56.d0
+          occult=3.7d0
+        case default
+          call mpistop('unsupported Yin-Yang coronagraph')
+        end select
+        if(R_occultor>one) occult=R_occultor
+        occult=occult*rsun
+        pixel=pixel/instrument_resolution_factor
+        sigma=one
+      else
+        call get_line_info(wavelength,ion,mass,logte,wl0,pixel,spec,sigma,slit)
+      end if
+      pixel=pixel*arcsec
+      sigma=sigma*pixel
+      bounds=radsyn_fov_rsun*rsun
+      if(all(bounds==zero)) bounds=[-xprobmax1,xprobmax1,-xprobmax1,xprobmax1]
+      origin=bounds([1,3])
+      extent=bounds([2,4])-origin
+      dims=radsyn_npix
+      if(all(dims==0)) then
+        if(dat_resolution) call get_native_datresol_spacing(pixel)
+        if(any(extent/pixel>huge(1)-1)) call mpistop('set a smaller Yin-Yang FOV or explicit radsyn_npix')
+        dims=max(1,ceiling(extent/pixel))
+        step=pixel
+        origin=origin+half*(extent-step*dims)
+      else
+        step=extent/dims
+      end if
+      if(product(int(dims,8))>=huge(1)) call mpistop('Yin-Yang image too large: specify radsyn_fov_rsun and radsyn_npix')
+      blur=instrument_postprocess.or.(.not.dat_resolution.and.all(radsyn_npix==0))
+      np=product(dims)
+      call init_vectors_spherical()
+      direction=yy_local(vec_LOS,yy_patch)
+      axes(:,1)=yy_local(vec_xI1,yy_patch)
+      axes(:,2)=yy_local(vec_xI2,yy_patch)
+      channels=merge(2,merge(3,1,thick),white)
+      nwout=merge(2,radsyn_euv_num_outputs(.false.,thick),white)
+      if(yy_world_rank==0) then
+        write(*,*) 'Yin-Yang detector pixels, origin and spacing [Rsun]',dims,origin/rsun,step/rsun
+        write(*,*) 'Yin-Yang DDA, PSF, transfer and scheme ',sph_use_dda,blur,trim(radiation_transfer),' ',trim(radsyn_thick_scheme)
+        allocate(frame(dims(1),dims(2),channels))
+      end if
+      call radsyn_get_segment_batch_limits(batch,limit,comm_limit)
+      batch=min(batch,np)
+      limit=min(limit,huge(1)/4)
+      if(.not.thick) limit=1
+      allocate(seg(4,limit),local(channels,batch),result(channels,batch),cache(igridstail))
+      allocate(cells(2*(block_nx1+block_nx2+block_nx3)+24))
+      allocate(x(dims(1)),y(dims(2)),dx(dims(1)),dy(dims(2)))
+      dx=step(1)
+      dy=step(2)
+      x=half*(bounds(1)+bounds(2))+[(step(1)*(i-half*(dims(1)+1)),i=1,dims(1))]
+      y=half*(bounds(3)+bounds(4))+[(step(2)*(i-half*(dims(2)+1)),i=1,dims(2))]
+      do leaf=1,igridstail
+        call yy_cache_leaf(cache(leaf),igrids(leaf),axes,origin,step,dims,white,thick,fl)
+      end do
+      fallbacks=0
+      first=1
+      do while(first<=np)
+        n=min(batch,np-first+1)
+        last=first+n-1
+        local=zero
+        ns=0
+        leaves: do leaf=1,igridstail
+          associate(c=>cache(leaf))
+          if(.not.c%has_pixels) cycle
+          do iy=max(c%ixPmin2,1+(first-1)/dims(1)),min(c%ixPmax2,1+(last-1)/dims(1))
+            q=(iy-1)*dims(1)
+            do ix=max(c%ixPmin1,first-q),min(c%ixPmax1,last-q)
+              p=q+ix-first+1
+              impact=sqrt(x(ix)**2+y(iy)**2)
+              if(impact<occult) cycle
+              ray=x(ix)*axes(:,1)+y(iy)*axes(:,2)
+              call yy_ray_trace(ray,direction,yy_patch,c%rface,c%thetaface,c%phiface,c%theta_cos, &
+                   c%phi_sin,c%phi_cos,opaque,sph_use_dda,cells,nc,fallback)
+              if(fallback) fallbacks=fallbacks+1
+              do m=1,nc
+                i=cells(m)%index(1)
+                j=cells(m)%index(2)
+                k=cells(m)%index(3)
+                a=cells(m)%first
+                b=cells(m)%last
+                ds=(b-a)*scale
+                s=c%source(i,j,k)
+                if(white) then
+                  call yy_thomson(a,b,impact,s,scale,local(:,p))
+                else if(thick) then
+                  ns=ns+1
+                  if(ns>limit) exit leaves
+                  seg(:,ns)=[dble(p),half*(a+b),s*ds,c%opacity(i,j,k)*ds]
+                else
+                  local(1,p)=local(1,p)+s*ds
+                end if
+              end do
+            end do
+          end do
+          end associate
+        end do leaves
+        if(thick) then
+          call yy_ordered_transfer(seg,ns,limit,comm_limit,local(:,1:n),retry)
+          if(retry) then
+            if(n==1) call mpistop('raise Yin-Yang segment budget for a single ray')
+            batch=max(1,n/2)
+            cycle
+          end if
+        end if
+        call MPI_REDUCE(local,result,channels*n,MPI_DOUBLE_PRECISION,MPI_SUM,0,MPI_COMM_WORLD,ierrmpi)
+        if(yy_world_rank==0) then
+          do p=1,n
+            ix=mod(first+p-2,dims(1))+1
+            iy=(first+p-2)/dims(1)+1
+            frame(ix,iy,:)=result(:,p)
+          end do
+        end if
+        first=last+1
+      end do
+      call MPI_REDUCE(fallbacks,total_fallbacks,1,MPI_INTEGER,MPI_SUM,0,MPI_COMM_WORLD,ierrmpi)
+      if(yy_world_rank/=0) return
+      if(blur) then
+        call yy_psf(frame(:,:,1),sigma/step)
+        if(white) call yy_psf(frame(:,:,2),sigma/step)
+        if(thick) call yy_psf(frame(:,:,3),sigma/step)
+      end if
+      if(white.and.blur) then
+        do iy=1,dims(2)
+          do ix=1,dims(1)
+            if(x(ix)**2+y(iy)**2<occult**2) frame(ix,iy,:)=zero
+          end do
+        end do
+      end if
+      if(thick.and.output_absorption_fraction) then
+        do iy=1,dims(2)
+          do ix=1,dims(1)
+            s=frame(ix,iy,3)
+            frame(ix,iy,nwout)=zero
+            if(s>zero) frame(ix,iy,nwout)=min(one,max(zero,one-frame(ix,iy,1)/s))
+          end do
+        end do
+      end if
+      if(activate_unit_arcsec) then
+        x=x/arcsec
+        y=y/arcsec
+        dx=dx/arcsec
+        dy=dy/arcsec
+      end if
+      call output_data(qunit,x,y,dx,dy,frame(:,:,1:nwout),dims(1),dims(2),nwout,datatype)
+      write(*,*) 'Yin-Yang ray fallbacks, final batch, wall seconds',total_fallbacks,batch,MPI_WTIME()-initial_time
+    end subroutine yy_image
+
     subroutine get_native_datresol_spacing(dxI)
       double precision, intent(out) :: dxI
 
@@ -5706,7 +6120,7 @@ module mod_thermal_emission
         dxI=min(abs(xprobmax1-xprobmin1)/(dble(domain_nx1)*refine_factor),&
                 abs(xprobmax2-xprobmin2)/(dble(domain_nx2)*refine_factor),&
                 abs(xprobmax3-xprobmin3)/(dble(domain_nx3)*refine_factor))
-      else if (coordinate==spherical) then
+      else if (coordinate==spherical.or.coordinate==yinyang) then
         rmin=max(smalldouble,min(xprobmin1,xprobmax1))
         sin_theta_min=max(smalldouble,min(abs(sin(xprobmin2)),&
                                              abs(sin(xprobmax2))))
@@ -5743,7 +6157,7 @@ module mod_thermal_emission
               if (slab) then
                 local_min=min(local_min,ps(igrid)%dx(ix^D,1),&
                   ps(igrid)%dx(ix^D,2),ps(igrid)%dx(ix^D,3))
-              else if (coordinate==spherical) then
+              else if (coordinate==spherical.or.coordinate==yinyang) then
                 rval=max(smalldouble,ps(igrid)%x(ix^D,1))
                 theta=ps(igrid)%x(ix^D,2)
                 dr=ps(igrid)%dx(ix^D,1)
@@ -5759,7 +6173,7 @@ module mod_thermal_emission
       enddo
 
       call MPI_ALLREDUCE(local_min,global_min,1,MPI_DOUBLE_PRECISION,MPI_MIN,&
-                         icomm,ierrmpi)
+                         merge(MPI_COMM_WORLD,icomm,yinyang_enabled),ierrmpi)
       if (global_min<=zero .or. global_min>half*huge(one)) then
         call mpistop("could not determine minimum dat-resolution image spacing")
       endif
@@ -6137,11 +6551,11 @@ module mod_thermal_emission
       integer :: ixP^L,ixP^D,nSubC^D,iSubC^D
       double precision :: xSubP1,xSubP2,dxSubP,xerf^L,fluxsubC,RsubC
       double precision :: TBsubC,PBsubC
-      double precision :: xSubC(1:3),dxSubC^D,xCent(1:2),xSubC_car(1:3)
+      double precision :: xSubC(1:3),dxSubC^D,xCent(1:2)
       double precision :: R_thick,dotp,dvolume,R_occult,Rc
       double precision :: dxl(1:3),x_sph(1:3),dx_sph(1:3)
       double precision :: unitv_r(1:3),unitv_theta(1:3),unitv_phi(1:3)
-      logical :: sun_back_side,emit
+      logical :: emit
 
       integer :: mass
       double precision :: logTe
@@ -6186,7 +6600,7 @@ module mod_thermal_emission
       endif
 
       ! integrate emission
-      R_thick=R_opt_thick*const_Rsun/unit_length
+      R_thick=opaque_radius()
       {do ix^D=ixOmin^D,ixOmax^D\}
         x_sph(1:3)=ps(igrid)%x(ix^D,1:3)
         dx_sph(1:3)=ps(igrid)%dx(ix^D,1:3)
@@ -6239,20 +6653,7 @@ module mod_thermal_emission
                 call get_cor_image_spherical(xSubC,xCent)
                 Rc=dsqrt(xCent(1)**2+xCent(2)**2) ! distance to sun center (on the image plane)
                 !
-                ! whether the local emitted photons can arrive the telescope
-                call spherical_to_cartesian(xSubC,xSubC_car)
-                call dot_product_loc(vec_LOS,xSubC_car,dotp)
-                sun_back_side=.true.
-                if (dotp<0.d0) sun_back_side=.false.
-                ! whether the local emission can reach the telescope
-                if (sun_back_side) then
-                  emit=.false.
-                  if (Rc>R_thick) emit=.true.
-                else
-                  emit=.true.
-                  if (xSubC(1)<=R_thick) emit=.false.
-                endif
-                !
+                emit=sph_subcell_visible(xSubC,Rc,R_thick)
                 if (emit) then
                   ! mapping the 3D coordinate to location at the image
                   ! distribution at nearby pixels
@@ -6300,7 +6701,7 @@ module mod_thermal_emission
       double precision :: sigma_PSF,sigma0,arcsec,pixel,LASCO_rsl
       double precision :: A,B,C,D,Rc,Ne0,TBsubC,PBsubC,factor
       double precision :: R_thick,dotp,dvolume,R_occult
-      double precision :: xSubC(1:3),dxSubC^D,xCent(1:2),xSubC_car(1:3)
+      double precision :: xSubC(1:3),dxSubC^D,xCent(1:2)
       double precision :: dxl(1:3),x_sph(1:3),dx_sph(1:3)
       double precision :: unitv_r(1:3),unitv_theta(1:3),unitv_phi(1:3)
       logical :: emit
@@ -6338,7 +6739,7 @@ module mod_thermal_emission
       sigma0=sigma_PSF*pixel
 
       ! integrate emission
-      R_thick=R_opt_thick*const_Rsun/unit_length
+      R_thick=opaque_radius()
       {do ix^D=ixOmin^D,ixOmax^D\}
         x_sph(1:3)=ps(igrid)%x(ix^D,1:3)
         dx_sph(1:3)=ps(igrid)%dx(ix^D,1:3)
@@ -6382,7 +6783,8 @@ module mod_thermal_emission
               Rc=dsqrt(xCent(1)**2+xCent(2)**2) ! distance to sun center (on the image plane)
               ! whether the local emitted photons can arrive the telescope
               emit=.false.
-              if (Rc>R_occult) then 
+              if (Rc>R_occult) then
+                if (.not.sph_subcell_visible(xSubC,Rc,R_thick)) cycle
                 emit=.true.
                 ! scaterring flux from cm^-3 of plasma
                 call get_whitelight_Thomson(RsubC,Rc,Ne0,A,B,C,D,TBsubC,PBsubC)
@@ -6491,18 +6893,14 @@ module mod_thermal_emission
       double precision :: uniform_tol
       double precision, allocatable :: xC(:,:,:,:),wC(:,:,:,:),dxC(:,:,:,:)
 
-      ! clean small values
+      ! Preserve faint coronal brightness in the double-precision Yin-Yang output.
       uniform_tol=1.d-10
-      do ix1=1,nxO1
-        do ix2=1,nxO2
-          do j=1,nWO
-            if (abs(wO(ix1,ix2,j))<smalldouble) wO(ix1,ix2,j)=zero
-          enddo
-        enddo
-      enddo
+      if(coordinate/=yinyang) then
+        where(abs(wO)<smalldouble) wO=zero
+      endif
 
       ! how many cells in each grid
-      if (dat_resolution) then
+      if (dat_resolution.and.coordinate/=yinyang) then
         if (datatype=='image_euv' .or. datatype=='image_sxr') then
           if (LOS_phi==0 .and. LOS_theta==90) then
             piece_nmax1=block_nx2
@@ -6616,7 +7014,8 @@ module mod_thermal_emission
       wholeExtent=0
       wholeExtent(2)=nXO1
       wholeExtent(4)=nXO2
-      sph_datres_no_doppler=dat_resolution .and. coordinate==spherical .and. trim(ray_method_active)=='spherical'
+      sph_datres_no_doppler=coordinate==yinyang.or. &
+        (dat_resolution.and.coordinate==spherical.and.ray_method_active=='spherical')
 
       if (mype==0) then
         inquire(qunit,opened=fileopen)
@@ -6640,9 +7039,14 @@ module mod_thermal_emission
         write(qunit,'(a)')'<?xml version="1.0"?>'
         write(qunit,'(a)',advance='no') '<VTKFile type="ImageData"'
         write(qunit,'(a)')' version="0.1" byte_order="LittleEndian">'
+        if(coordinate==yinyang) then
+          write(qunit,'(a,3(1x,es25.16e3),a,6(i10),a,3(1x,es25.16e3),a)') '  <ImageData Origin="', &
+              origin,'" WholeExtent="',wholeExtent,'" Spacing="',spacing,'">'
+        else
         write(qunit,'(a,3(1pe14.6),a,6(i10),a,3(1pe14.6),a)')'  <ImageData Origin="',&
               origin,'" WholeExtent="',wholeExtent,'" Spacing="',spacing,'">'
-        ! file info        
+        endif
+        ! file info
         write(qunit,'(a)')'<FieldData>'
         write(qunit,'(2a)')'<DataArray type="Float32" Name="TIME" ',&
                            'NumberOfTuples="1" format="ascii">'
@@ -6708,7 +7112,11 @@ module mod_thermal_emission
           endif
           write(qunit,'(a,a,a)')&
             '<DataArray type="Float64" Name="',TRIM(vname),'" format="ascii">'
-          write(qunit,'(200(1pe14.6))') ((wO(ixC1,ixC2,iw),ixC1=1,nXO1),ixC2=1,nXO2)
+          if(coordinate==yinyang) then
+            write(qunit,'(64(1x,es25.16e3))') ((wO(ixC1,ixC2,iw),ixC1=1,nXO1),ixC2=1,nXO2)
+          else
+            write(qunit,'(200(1pe14.6))') ((wO(ixC1,ixC2,iw),ixC1=1,nXO1),ixC2=1,nXO2)
+          endif
           write(qunit,'(a)')'</DataArray>'
         enddo
         write(qunit,'(a)')'</CellData>'
@@ -6745,7 +7153,8 @@ module mod_thermal_emission
       nP2=nC2+1
       np=nP1*nP2
       nc=nC1*nC2
-      sph_datres_no_doppler=dat_resolution .and. coordinate==spherical .and. trim(ray_method_active)=='spherical'
+      sph_datres_no_doppler=coordinate==yinyang.or. &
+        (dat_resolution.and.coordinate==spherical.and.ray_method_active=='spherical')
       ! cell corner location     
       do ixP=1,nPiece
         do ix1=1,nP1
@@ -6836,6 +7245,7 @@ module mod_thermal_emission
               endif
             else if (datatype=='image_whitelight') then
               write(vname,'(a)')'whitelight'
+              if(coordinate==yinyang) vname=merge('B ','pB',j==1)
             else if (datatype=='spectrum_euv') then
               if (spectrum_wl==1354) then
                 write(vname,'(a,i4)') "SG",spectrum_wl
@@ -6845,7 +7255,11 @@ module mod_thermal_emission
             endif
             write(qunit,'(a,a,a)')&
               '<DataArray type="Float64" Name="',TRIM(vname),'" format="ascii">'
-            write(qunit,'(200(1pe14.6))') ((wC(ixP,ixC1,ixC2,j),ixC1=1,nC1),ixC2=1,nC2)
+            if(coordinate==yinyang) then
+              write(qunit,'(64(1x,es25.16e3))') ((wC(ixP,ixC1,ixC2,j),ixC1=1,nC1),ixC2=1,nC2)
+            else
+              write(qunit,'(200(1pe14.6))') ((wC(ixP,ixC1,ixC2,j),ixC1=1,nC1),ixC2=1,nC2)
+            endif
             write(qunit,'(a)')'</DataArray>'
           enddo
           write(qunit,'(a)')'</CellData>'
@@ -6853,7 +7267,9 @@ module mod_thermal_emission
           write(qunit,'(a)')'<DataArray type="Float32" NumberOfComponents="3" format="ascii">'
           do ix2=1,nP2
             do ix1=1,nP1
-              if (datatype=='image_euv' .and. dat_resolution) then
+              if(coordinate==yinyang) then
+                write(qunit,'(3(1x,es25.16e3))') xP(ixP,ix1,ix2,1),xP(ixP,ix1,ix2,2),zero
+              else if (datatype=='image_euv' .and. dat_resolution) then
                 if (LOS_phi==0 .and. LOS_theta==90) then
                   write(qunit,'(3(1pe14.6))') 0.d0,xP(ixP,ix1,ix2,1),xP(ixP,ix1,ix2,2)
                 else if (LOS_phi==90 .and. LOS_theta==90) then

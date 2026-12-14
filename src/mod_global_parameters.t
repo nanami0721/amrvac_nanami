@@ -191,11 +191,17 @@ module mod_global_parameters
   integer :: radsyn_segment_comm_factor
   !> Print synthetic-emission ray-tracing profiling counters
   logical :: radsyn_verbose
+  !> Yin-Yang detector edges in solar radii and pixel counts. Zero selects automatic sizing.
+  double precision :: radsyn_fov_rsun(4)
+  integer :: radsyn_npix(2)
+  character(len=std_len) :: radsyn_thick_scheme
   !> spectral window
   double precision :: spectrum_window_min,spectrum_window_max
   !> location of the slit
   double precision :: location_slit
-  !> for spherical coordinate, region below it (unit=Rsun) is treated as not transparent
+  !> Use the inner radial face as the opaque surface in spherical images.
+  double precision, parameter :: R_opt_thick_auto=-1.d0
+  !> Opaque sphere radius in solar radii, zero for no sphere, -1 for automatic.
   double precision :: R_opt_thick
 
   !> domain percentage cut off shifted from each boundary when converting data

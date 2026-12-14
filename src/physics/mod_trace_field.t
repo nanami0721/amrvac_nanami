@@ -124,7 +124,8 @@ module mod_trace_field
   private :: trace_sample_B_on_domain_face_limit
   private :: trace_locate_face_limit_grid
   private :: trace_face_normal,trace_project_to_boundary_face
-  private :: trace_make_perp_basis,trace_debug_nan
+  public :: trace_make_perp_basis
+  private :: trace_debug_nan
   private :: trace_face_from_dim_side,trace_face_Bn,trace_face_is_boundary
   private :: trace_boundary_face_at_point
   private :: trace_periodic_phi,trace_physical_dimension
@@ -147,13 +148,13 @@ module mod_trace_field
   private :: trace_spherical_rmin_q_prepare_seed_result
   private :: trace_spherical_rmin_q_finalize_from_states
   private :: trace_spherical_radial_q_finalize_from_states
-  private :: trace_spherical_radial_q_face_pair_admitted
+  public :: trace_spherical_radial_q_face_pair_admitted
   private :: trace_spherical_radial_endpoint_matrix
   private :: trace_spherical_radial_project_to_surface
   private :: trace_spherical_qperp_prepare_seed_result
   private :: trace_spherical_qperp_finalize_from_states
   private :: trace_spherical_qperp_compute_from_states
-  private :: trace_spherical_q_from_endpoint_matrices
+  public :: trace_spherical_q_from_endpoint_matrices
   private :: trace_spherical_basis,trace_spherical_coord_to_cart
   private :: trace_cart_to_spherical_coord
   private :: trace_spherical_sample_B_bhat_cart

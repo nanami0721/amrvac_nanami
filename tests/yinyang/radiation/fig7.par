@@ -1,0 +1,21 @@
+! Overlay for a global wind checkpoint. Set the actual path before use.
+&filelist
+  convert=T
+  autoconvert=F
+  firstprocess=F
+  convert_type='synoptic_mpi'
+  restart_from_file='data/wind_{patch}0010.dat'
+/
+&synopticlist
+  map_mode='whitelight'
+  map_prefix='fig7_'
+  map_radii=4.93d0
+  map_radius_unit='Rsun'
+  map_nlon=90
+  map_nlat=90
+  map_observer_lat=-5.56d0
+  map_nviews=360
+  map_npa=720
+  map_nrgf=T
+  map_median_window=2.5d0
+/

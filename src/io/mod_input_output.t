@@ -302,7 +302,7 @@ contains
           radio_frequency,radio_beam_fwhm,radio_beam_pixel_size,&
           radsyn_pixel_batch,radsyn_segment_batch_factor,radsyn_segment_memory_mb,&
           radsyn_segment_comm_factor,&
-          radsyn_verbose,&
+          radsyn_verbose,radsyn_fov_rsun,radsyn_npix,radsyn_thick_scheme,&
           spectrum_window_min,spectrum_window_max,&
           instrument_resolution_factor,activate_unit_arcsec,&
           filename_whitelight,whitelight_instrument,R_occultor,R_opt_thick,&
@@ -537,12 +537,15 @@ contains
     radsyn_segment_memory_mb = 8.d0
     radsyn_segment_comm_factor = 16
     radsyn_verbose = .false.
+    radsyn_fov_rsun = 0.d0
+    radsyn_npix = 0
+    radsyn_thick_scheme = 'foreground'
     direction_slit = -1
     instrument_resolution_factor=1.d0
     activate_unit_arcsec=.true.
     whitelight_instrument='LASCO/C2'
     R_occultor=-1.d0
-    R_opt_thick=1.d0
+    R_opt_thick=R_opt_thick_auto
     dat_resolution=.false.
     output_tau=.false.
     output_absorption_fraction=.false.
@@ -748,6 +751,7 @@ contains
     ! Give priority to non-zero small temperature
     if (small_temperature>0.d0) small_pressure=small_density*small_temperature
 
+    if(convert_type=='synoptic_mpi'.and.autoconvert) call mpistop('synoptic_mpi is an offline conversion')
     if(convert) autoconvert=.false.
 
     where (tsave_log < bigdouble) tsave(:, 1) = tsave_log

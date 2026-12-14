@@ -15,6 +15,7 @@ contains
     use mod_thermal_emission
     use mod_magnetic_helicity, only: mh_run_task
     use mod_magnetic_topology, only: mt_run_topology_task
+    use mod_synoptic, only: synoptic_run
 
     character(len=std_len) :: convert_type_elem
     integer :: i
@@ -59,6 +60,8 @@ contains
         call mh_run_task()
       case('magnetic_topology')
         call mt_run_topology_task()
+      case('synoptic_mpi')
+        call synoptic_run()
       case('user','usermpi')
          if (.not. associated(usr_special_convert)) then
             call mpistop("usr_special_convert not defined")

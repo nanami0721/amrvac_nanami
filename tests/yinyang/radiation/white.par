@@ -1,0 +1,16 @@
+&filelist
+ convert=T
+ autoconvert=F
+ firstprocess=F
+ convert_type='WIvtiCCmpi'
+ restart_from_file='shell_{patch}0000.dat'
+/
+&emissionlist
+ whitelight_instrument='LASCO/C2'
+ filename_whitelight='white_'
+ LOS_theta=90.d0
+ LOS_phi=0.d0
+ radsyn_npix=65,65
+ radsyn_fov_rsun=-3.1,3.1,-3.1,3.1
+ activate_unit_arcsec=F
+/

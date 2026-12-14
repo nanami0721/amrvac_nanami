@@ -35,3 +35,15 @@ Both use the same GLM AMR path.
 The [CT AMR fixture](ct_amr/README.md) covers interior refine/evolve/coarsen,
 fully matched fine levels, cross-level transport, a dynamic L4 seam and a
 prescribed inner-wall edge test at a coarse/fine seam junction.
+
+## Offline conversion
+
+Both examples generate small paired snapshots from analytic initial
+conditions. Run them in **separate** external directories. They use different
+`mod_usr.t` files and the same default snapshot prefix. Native conversion
+requires MPI. Python is optional for plotting and regression tests.
+
+- [Radiation synthesis](radiation/README.md) covers AIA EUV and white-light
+  images, shell maps and white-light synoptic maps.
+- [Magnetic topology](topology/README.md) traces field lines and computes
+  length, twist, Q and Qperp on one shared-memory node.

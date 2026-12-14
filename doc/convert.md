@@ -30,6 +30,14 @@ We now give some brief info on how to use the same executable _amrvac_ (which
 you already compiled and used to obtain output _*.dat_ files with), to convert
 a single or all _*.dat_ file(s) to one of these formats.
 
+For paired 3D Yin–Yang MHD snapshots, use an even number of MPI ranks with
+the original case settings. The following offline converters have examples
+that generate their own input snapshots.
+
+- [AIA EUV and white-light images](../tests/yinyang/radiation/README.md)
+- [Shell and white-light synoptic maps](synoptic.md)
+- [Magnetic topology](magnetic_topology_qsl.md#yin-yang-snapshots) on one shared-memory node
+
 # Converting (on a single CPU) {#converting}
 
 ** Note that all the steps below assume you're running on a single CPU. The same steps are to be taken for obtaining any of the other precoded data formats. One important warning is due: when you run a simulation for some reason twice, and you did not erase the previously created _*.dat_ files, these files are overwritten (if the base_filename has not changed). Then, it may be that conversion fails, since the end of the file may contain some leftover data from the previous time, if the filelength has changed due to some other reason. The only remedy to this is that one should always remove old _*.dat_ files, or never forget to change the name for the files accordingly, by setting _base_filename_ in the _&amp;filelist;_.**

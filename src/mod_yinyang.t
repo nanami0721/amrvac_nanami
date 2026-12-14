@@ -62,6 +62,7 @@ module mod_yinyang
   procedure(case_wall_update),pointer,public :: yy_case_amr_wall_refine=>null()
   logical,save :: special_inner_ct=.false.
   public :: yy_runtime_ct_edges, yy_runtime_ct_ghosts, yy_ct_radial_cells
+  public :: yy_synoptic_frozen_halos
   type yy_runtime_ct_plan
     type(yy_ct_patch_plan) :: patch
     type(yy_ct_stage_plan) :: edges
@@ -1489,6 +1490,28 @@ contains
     end do
   end subroutine
 
+  ! Offline magnetic diagnostics need frozen CT ghosts in addition to the
+  ! evolved ghosts. Keep the live state and its active frozen centers intact.
+  subroutine yy_synoptic_frozen_halos(s,frozen)
+    type(state),intent(in) :: s(max_blocks)
+    type(state),allocatable,target,intent(out) :: frozen(:)
+    integer :: n,g,ixS^L
+    call yy_runtime_ct_prepare(s)
+    allocate(frozen(max_blocks))
+    do n=1,igridstail
+      g=igrids(n)
+      ixS^L=s(g)%ixGs^L;
+      allocate(frozen(g)%ws(ixS^S,nws))
+      frozen(g)%ws=s(g)%B01s
+      frozen(g)%B01s=>frozen(g)%ws
+      frozen(g)%surfaceC=>s(g)%surfaceC
+      frozen(g)%surface=>s(g)%surface
+    end do
+    ! Sibling faces first, then chart-edge faces and their sibling copies.
+    ! The shell sampler uses one-sided stencils at physical radial walls.
+    call yy_ordered_ct_ghosts(runtime_ct(1)%patch,runtime_ct(1)%ghosts,frozen)
+  end subroutine yy_synoptic_frozen_halos
+
   subroutine yy_runtime_ct_ghosts(s,sibling_faces_filled,faces_only)
     type(state),intent(inout) :: s(max_blocks)
     logical,optional,intent(in) :: sibling_faces_filled,faces_only
@@ -1601,6 +1624,13 @@ contains
     saved_ranks=yy_world_size
     stored_version=2
     allow_repartition=yy_ct_experimental.and.refine_max_level>1
+    ! Offline imaging and magnetic topology may read fixed-grid v2 pairs on fewer/more ranks.
+    if(convert.and..not.autoconvert.and..not.writing) then
+      select case(convert_type)
+      case('EIvtiCCmpi','EIvtuCCmpi','WIvtiCCmpi','WIvtuCCmpi','synoptic_mpi','magnetic_topology')
+        allow_repartition=.true.
+      end select
+    end if
     if(mype==0) then
       inquire(file=trim(filename),size=bytes,iostat=ios)
       if(ios/=0.or.bytes<=0) call mpistop('invalid yinyang checkpoint data size')

@@ -1,7 +1,7 @@
 # Magnetic Topology and QSL Products
 
-This module provides field-line topology products for Cartesian and spherical
-MHD data:
+This module provides field-line topology products for Cartesian, spherical and
+Yin–Yang MHD data. Supported diagnostics include
 
 - field-line length;
 - twist number `Tw`;
@@ -36,7 +36,96 @@ Spherical surface products, `seed_products`, and `spherical_cloud_products`
 support RK2 and `rk45_spherical` for Q-only, Qperp-only, and fused combined
 Q+Qperp requests.
 
-## Complete periodic longitude in spherical coordinates
+## Yin-Yang snapshots
+
+For a paired 3D MHD checkpoint use the original Yin–Yang mesh and physics
+settings, with `set_coordinate_system('yinyang')`. Use offline conversion
+on **one MPI-3 shared-memory node**, with an even number of ranks, one
+thread per rank and sufficient `max_blocks` on each patch. The converter
+partitions seeds over the world communicator. A v2 pair can be read with
+a different even rank count. Keep both DAT files, their `.yy` metadata and
+completion markers together. Leave regridding and output-level filtering
+off to sample the native leaves.
+
+Example overlay for a sphere of radius 5 in simulation length units
+
+```fortran
+&filelist
+  convert=T, autoconvert=F, firstprocess=F, reset_grid=F
+  convert_type='magnetic_topology'
+  restart_from_file='data/polytropic_{patch}0010.dat'
+/
+&magnetic_topology_list
+  mt_mode='spherical_surface_products', mt_seed_surface='rconst'
+  mt_seed_coord=5.d0, mt_n1=360, mt_n2=720
+  mt_seed_layout='cell_centered'
+  mt_compute_length=T, mt_compute_twist=T, mt_compute_q=T, mt_compute_qperp=T
+  mt_trace_integrator='rk45_spherical', mt_step_control='cell_fraction'
+  mt_step_fraction=0.25d0, mt_yy_blend_cells=2.d0
+  mt_rk45_atol=1.d-13, mt_rk45_rtol=1.d-12, mt_rk45_tangent_rtol=1.d-9
+  mt_output_prefix='shell5', mt_write_csv=T, mt_vtk_detail='full'
+/
+```
+
+Launch with `OMP_NUM_THREADS=1 mpirun -np 4 ./amrvac -i amrvac.par topology.par`
+after adjusting the rank and block counts. Use a fresh prefix for each run.
+Seeds and endpoints are global `(r, colatitude, longitude)` in radians for
+angles, in the Yin world frame. Both poles are covered. Longitude wraps
+modulo 2π. The first index varies fastest. The default layout samples cell
+centres. Endpoint sampling includes both ends of the interval.
+
+| Mode | Coordinates in order |
+| --- | --- |
+| `seed_products` | `mt_seed_file` with three whitespace-separated columns r, θ, φ |
+| `spherical_surface_products` | `rmin` or `rconst` uses θ, φ. `theta_const` uses r, φ. `phi_const` uses r, θ. Specify a constant with `mt_seed_coord`. |
+| `spherical_surface_products` with `radial_plane` | r, signed great-circle angle from the nonpolar reference `mt_seed_theta0, mt_seed_phi0`. `mt_seed_alpha` rotates the direction from increasing θ towards increasing φ. |
+| `spherical_cloud_products` | r, θ, φ in VTU vertex batches, no CSV |
+
+Use `mt_n1`, `mt_n2`, and for clouds `mt_n3`, with optional corresponding
+`mt_s1min` through `mt_s3max` bounds. Default sphere ranges are [0,π]
+and [0,2π]. The sampling surface does not change the integration limits.
+
+The node shares one field with three double-precision components per leaf
+vertex. Fixed B1 snapshots also use a temporary shared array of active
+cell centres. Within each patch, the converter constructs total B, uses
+one-sided linear limits at the shell and patch walls, and constrains
+hanging vertices to the coarser interpolant. It differentiates the same
+trilinear spherical interpolant, including basis derivatives. In the overlap
+each patch tapers from its edge with a cubic smoothstep over
+`mt_yy_blend_cells` base angular cells. The normalized blend of the two
+world vectors includes the weight derivative in its Jacobian. This field
+is continuous and need not preserve the discrete CT divergence constraint.
+
+Both directions are integrated in Cartesian space with RK2 or adaptive
+Cash–Karp RK45. The example gives the Yin–Yang RK45 defaults. The automatic
+step budget includes an eightfold allowance for adaptive steps across
+gradient jumps. A positive `mt_max_steps` sets a hard limit per direction.
+Length is in code units. Signed twist in turns integrates
+`B · curl(B) / (4π |B|²)` over positive arc length. The two transported
+tangent vectors define both the radial-sphere mapping and its perpendicular
+counterpart. All four products share the trace when requested together.
+
+Use full VTU or CSV for quantitative work. Mask each product with its
+corresponding `valid`, `valid_twist`, `valid_Q` or `valid_Qperp` flag.
+Invalid output can contain zeros or partial integrals. `q` and `qperp`
+are the linear factors and both logs are base 10. Faces 1 and 2 are inner
+and outer. `connection_type_spherical` is 0 for unfinished, 1 for inner
+to inner, 2 for inner to outer in either orientation, and 4 for outer to
+outer. The last pair has no standard Q and can have valid Qperp.
+Statuses include 1 for success, 2 for weak field or grazing projection,
+3 for step limit, 4 for outside seed, 6 for invalid or excluded mapping,
+12 for a grazing boundary and 13 for a singular matrix.
+
+`Br_seed` is in code units. `crossings` counts changes of sign of
+x|x| + y² − z² along accepted points. `overlap_length` estimates length
+inside the blend. `max_patch_delta` is the maximum vector difference
+divided by the larger local magnitude where both patches contribute.
+`max_divB_scaled` measures max h|div B|/|B|, and `max_level` records the
+finest patch level encountered. Check step and blend-width sensitivity in
+regions with large Q or patch discrepancies. See the
+[regression fixture](../tests/yinyang/topology/README.md).
+
+## Complete periodic longitude in ordinary spherical coordinates
 
 The three spherical entry routes (`seed_products`,
 `spherical_surface_products`, `spherical_cloud_products`) support full `2*pi`
@@ -119,7 +208,7 @@ and an arbitrarily oriented embedded surface.
 
 ## OpenMP Post-Processing
 
-Magnetic-topology conversion is a single-MPI-rank backend. Run it with
+Cartesian and ordinary spherical conversions use one MPI rank. Run them with
 `convert_type='magnetic_topology'` and use OpenMP threads inside that rank:
 
 ```sh
@@ -127,7 +216,7 @@ OMP_NUM_THREADS=8 OMP_PROC_BIND=close OMP_PLACES=cores \
   mpirun -np 1 ./amrvac -convert -if snapshot.dat -i amrvac.par topology.par
 ```
 
-Do not launch this conversion with multiple MPI ranks. The separate
+For the paired-grid MPI path see [Yin–Yang snapshots](#yin-yang-snapshots). The separate
 `convert_type='magnetic_helicity'` backend is the MPI-parallel path.
 
 The tested OpenMP route is the gfortran `ARCH=openmp` build, which enables
