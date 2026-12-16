@@ -1,5 +1,6 @@
 """Run from a disposable directory with the compiled fixture ./amrvac."""
 import json
+import re
 import subprocess
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -50,18 +51,18 @@ def trace(cfg, tag, ranks=4, extra='', surface='rmin', step=1., rk='rk45_spheric
  convert=T,firstprocess=F,restart_from_file='{name}_{{patch}}0000.dat',convert_type='magnetic_topology'""")
     if native:
         par=par.replace('_{patch}','')
+    integration = (f"mt_trace_integrator='{rk}',mt_step_control='cell_fraction',mt_step_fraction={step}"
+                   if step is not None else '')
     par+=f"""
 &magnetic_topology_list
  mt_mode='{mode}',mt_seed_surface='{surface}',mt_seed_layout='cell_centered'
  mt_n1=12,mt_n2=24,mt_n3=3,mt_seed_file='seeds.txt'
- mt_trace_integrator='{rk}',mt_step_control='cell_fraction',mt_step_fraction={step}
+ {integration}
  {flags}
  mt_write_csv=T,mt_vtk_detail='full',mt_output_prefix='{tag}'
  {extra}
 /
 """
-    if step is None:
-        par='\n'.join(line for line in par.splitlines() if 'mt_trace_integrator' not in line)+'\n'
     run(tag,par,ranks,bad)
     if bad:
         return
@@ -71,7 +72,7 @@ def trace(cfg, tag, ranks=4, extra='', surface='rmin', step=1., rk='rk45_spheric
     if mode=='spherical_cloud_products':
         assert len(arrays['valid'])==864
         return
-    tab=np.genfromtxt(vtu.with_suffix('.csv'),names=True,delimiter=',')
+    tab=np.genfromtxt(vtu.with_suffix('.csv'),names=True,delimiter=',',ndmin=1)
     if native:
         return tab
     for k,v in arrays.items():
@@ -177,6 +178,62 @@ for n in (32,48,64):
                 # Adaptive traces can take different steps when Q is omitted.
                 np.testing.assert_allclose(single[key], a[key], rtol=0, atol=1e-5)
                 record(flag+'_solo_delta',float(abs(a[key]-single[key]).max()))
+# Exercise the public default without an integrator, step control, or tolerance
+# in the input. Reuse the already generated finite-pitch helix snapshot.
+helix = Path('p2mesh64.par').read_text()
+default = trace(helix, 'helix_default', step=None)
+log = Path('helix_default.log').read_text()
+assert 'YY topology integrator=rk45_spherical, step control=cell_fraction' in log
+assert 'YY topology RK45 atol/rtol/tangent rtol' in log
+strict_settings = (
+    "mt_trace_integrator='rk45_spherical',mt_step_control='cell_fraction',"
+    "mt_step_fraction=0.25d0,mt_yy_blend_cells=2.d0,mt_rk45_atol=1.d-13,"
+    "mt_rk45_rtol=1.d-12,mt_rk45_tangent_rtol=1.d-9")
+strict = trace(helix, 'helix_strict', step=None, extra=strict_settings)
+assert 'YY topology RK45 method=Cash-Karp 5(4)' in Path('helix_strict.log').read_text()
+use = abs(default['seed_r'] * np.cos(default['seed_theta'])) > 0.25
+for key in ('valid', 'valid_twist', 'valid_Q', 'valid_Qperp', 'face_forward', 'face_backward'):
+    np.testing.assert_array_equal(default[key][use], strict[key][use])
+for key, threshold in (('logQ', 0.05), ('logQperp', 0.05), ('twist_total', 0.01)):
+    error = np.percentile(abs(default[key][use] - strict[key][use]), 95)
+    assert error <= threshold, (key, error)
+length_error = abs(default['length_total'][use] / strict['length_total'][use] - 1)
+assert np.percentile(length_error, 95) <= 0.01
+record('helix_default', check(default, 2, 64))
+
+# On the inclined uniform field, the seed nearly perpendicular to the
+# magnetic axis has a grazing radial-sphere mapping. The other seed has
+# Q near two. Only the first trace needs refinement.
+inclined = Path('p1mesh64.par').read_text()
+theta = 1.02
+phi = np.arccos((0.002 - 0.8*np.cos(theta))/(0.6*np.sin(theta))) - np.arctan2(0.48,0.36)
+np.savetxt('seeds.txt', [[1.25,theta,phi],[1.25,0.25,0.5]], fmt='%.17g')
+refined = trace(inclined, 'default_refines', step=None, mode='seed_products')
+explicit = trace(inclined, 'strict_control', step=None, mode='seed_products', extra=strict_settings)
+log = Path('default_refines.log').read_text()
+assert 'YY topology RK45 method=Dormand-Prince 5(4)' in log
+count = re.search(r'YY topology lines refined at strict tolerances=(\d+)', log)
+assert count is not None and int(count[1]) == 1
+assert np.all(refined['valid_Q'] == 1) and refined['logQ'][0] >= 2
+for key in ('logQ','logQperp','twist_total','length_total'):
+    np.testing.assert_allclose(refined[key][0], explicit[key][0], rtol=0, atol=1e-12)
+record('automatic_refinement', int(count[1]))
+
+# A well-conditioned dipole loop returns to its starting boundary.
+# The default repeats it at intermediate precision before returning all products.
+dipole = Path('p3mesh64.par').read_text()
+np.savetxt('seeds.txt', [[1.25, 1.1780972450961724, 0.6544984694978736]], fmt='%.17g')
+rechecked = trace(dipole, 'default_rechecks', step=None, mode='seed_products')
+fixed_accuracy = trace(dipole, 'strict_same_face', step=None, mode='seed_products', extra=strict_settings)
+log = Path('default_rechecks.log').read_text()
+assert 'YY topology same-face lines rechecked=1' in log
+assert 'YY topology lines refined at strict tolerances=0' in log
+for key in ('face_forward','face_backward','valid','valid_twist','valid_Q','valid_Qperp'):
+    assert np.all(rechecked[key] == 1) and np.all(fixed_accuracy[key] == 1)
+for key in ('logQ','logQperp','twist_total','length_total'):
+    np.testing.assert_allclose(rechecked[key], fixed_accuracy[key], rtol=0, atol=2e-4)
+record('same_face_recheck', True)
+
 fixed=initial("fixedsplit",1,ct=True,stretch=True)
 a=trace(fixed,"fixedtwo",2)
 b=trace(fixed,"fixedfour")

@@ -136,6 +136,7 @@ module mod_magnetic_topology
   integer :: mt_n3 = -1
   integer :: mt_chunk_nz = -1
   logical :: mt_profile_spherical = .false.
+  logical :: mt_yy_fast_accuracy=.false.
   logical :: mt_params_loaded = .false.
 
   type, private :: mt_vti_array_desc
@@ -235,6 +236,16 @@ contains
         mt_step_control='domain_fraction'
       endif
     endif
+    if(yinyang_enabled) then
+      mt_yy_fast_accuracy=mt_lowercase(mt_trace_integrator)=='rk45_spherical'.and. &
+        mt_lowercase(mt_step_control)=='cell_fraction'.and.mt_max_steps<=0.and. &
+        mt_step_fraction==mt_unset_real.and.mt_rk45_atol==mt_unset_real.and. &
+        mt_rk45_rtol==mt_unset_real.and.mt_rk45_tangent_rtol==mt_unset_real
+      if(mt_step_fraction==mt_unset_real) mt_step_fraction=merge(8.d0,0.25d0,mt_yy_fast_accuracy)
+      if(mt_rk45_atol==mt_unset_real) mt_rk45_atol=merge(1.d-8,1.d-13,mt_yy_fast_accuracy)
+      if(mt_rk45_rtol==mt_unset_real) mt_rk45_rtol=merge(6.d-5,1.d-12,mt_yy_fast_accuracy)
+      if(mt_rk45_tangent_rtol==mt_unset_real) mt_rk45_tangent_rtol=merge(1.d-3,1.d-9,mt_yy_fast_accuracy)
+    end if
     mt_step_mode=trace_step_control_id(mt_step_control)
     mt_params_loaded=.true.
   end subroutine mt_params_read
@@ -314,11 +325,13 @@ contains
     use mod_global_parameters, only: convert,autoconvert,firstprocess,dpi,yy_world_rank,yy_world_size,ierrmpi
     use mpi
     use mod_yinyang_topology, only: yy_options,yy_cols,yy_topo_init,yy_topo_trace,yy_topo_close
+    use mod_yinyang_topology, only: yy_topo_results_open,yy_topo_results_sync,yy_topo_results_close
     type(yy_options) :: opt
     character(len=mt_task_name_len) :: mode,surf,layout,suffix,vtu,csv,integrator
-    double precision,allocatable :: seeds(:,:),local(:,:),result(:,:)
+    double precision,allocatable :: seeds(:,:)
+    double precision,pointer,contiguous :: result(:,:)
     double precision :: lo(3),hi(3),coord,theta0,phi0,alpha,raw(3)
-    integer :: n,n1,n2,n3,u,i,j,m,k,npart,batch,first,last,offset,idx,nd(3)
+    integer :: n,n1,n2,n3,u,i,j,m,npart,offset,idx,nd(3)
     logical :: cloud,points
     if(.not.convert.or.autoconvert.or.firstprocess) call mpistop('Yin-Yang topology needs offline unmodified input')
     if(.not.mt_params_loaded) call mt_params_read(par_files)
@@ -335,6 +348,7 @@ contains
     mt_vtk_detail=mt_lowercase(mt_vtk_detail)
     if(mt_vtk_detail/='full'.and.mt_vtk_detail/='minimal') call mpistop('Invalid mt_vtk_detail')
     opt%rk45=integrator=='rk45_spherical'
+    opt%fast=mt_yy_fast_accuracy
     opt%twist=mt_compute_twist
     opt%tangent=mt_compute_q.or.mt_compute_qperp
     opt%steps=mt_max_steps
@@ -434,14 +448,13 @@ contains
     if(csv==vtu) call mpistop('Use different VTU and CSV filenames')
     n=n1*n2*n3
     nd=[n1,n2,n3]
-    ! Each rank owns a disjoint seed subset. Reduce one batch at a time.
-    batch=min(8192,n)
+    ! Each rank writes a disjoint set of result rows in node-local shared memory.
     npart=n
     ! Clouds can be streamed as independent VTU pieces. Surface quads need the full grid.
     if(cloud) npart=min(n,65536)
-    allocate(local(yy_cols,batch),result(yy_cols,merge(npart,batch,yy_world_rank==0)))
     if(cloud.or.yy_world_rank/=0) allocate(seeds(npart,3))
     call yy_topo_init(opt)
+    call yy_topo_results_open(npart,result)
     if(yy_world_rank==0) open(newunit=u,file=trim(vtu),status='replace',action='write')
     do offset=0,n-1,npart
       m=min(n-offset,npart)
@@ -457,19 +470,15 @@ contains
       do j=1,3
         call MPI_Bcast(seeds(:,j),m,MPI_DOUBLE_PRECISION,0,MPI_COMM_WORLD,ierrmpi)
       end do
-      do first=1,m,batch
-        last=min(first+batch-1,m)
-        local=0.d0
-        do i=first+yy_world_rank,last,yy_world_size
-          raw=seeds(i,:)
-          call yy_topo_trace(raw,local(:,i-first+1))
-        end do
-        k=merge(first,1,yy_world_rank==0)
-        call MPI_Reduce(local,result(1,k),yy_cols*(last-first+1),MPI_DOUBLE_PRECISION,MPI_SUM,0,MPI_COMM_WORLD,ierrmpi)
+      do i=1+yy_world_rank,m,yy_world_size
+        raw=seeds(i,:)
+        call yy_topo_trace(raw,result(:,i))
       end do
+      call yy_topo_results_sync()
       if(yy_world_rank==0) call mt_write_yy_piece(u,csv,result(:,1:m),n1,merge(1,n2,cloud),offset==0,offset+m==n)
     end do
     if(yy_world_rank==0) close(u)
+    call yy_topo_results_close(result)
     call yy_topo_close()
   end subroutine mt_yinyang_task
 
@@ -557,6 +566,7 @@ contains
 
   subroutine mt_set_default_params()
     mt_params_loaded=.false.
+    mt_yy_fast_accuracy=.false.
     mt_yy_blend_cells=2.d0
     mt_mode=''
     mt_output_file=''
@@ -578,14 +588,13 @@ contains
     mt_rk45_max_grow=5.d0
     mt_rk45_tangent_floor=1.d0
     mt_rk45_tangent_rtol=trace_default_rk45_tangent_rtol
-    ! A trilinear reconstructed field is continuous, but its derivative
-    ! jumps at cell faces. Resolve these jumps for tangent transport.
     if(yinyang_enabled) then
       mt_seed_layout='cell_centered'
       mt_trace_integrator='rk45_spherical'
-      mt_rk45_atol=1.d-13
-      mt_rk45_rtol=1.d-12
-      mt_rk45_tangent_rtol=1.d-9
+      mt_step_fraction=mt_unset_real
+      mt_rk45_atol=mt_unset_real
+      mt_rk45_rtol=mt_unset_real
+      mt_rk45_tangent_rtol=mt_unset_real
     end if
     mt_max_steps=-1
     mt_max_steps_factor=2.d0

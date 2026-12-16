@@ -60,9 +60,6 @@ Example overlay for a sphere of radius 5 in simulation length units
   mt_seed_coord=5.d0, mt_n1=360, mt_n2=720
   mt_seed_layout='cell_centered'
   mt_compute_length=T, mt_compute_twist=T, mt_compute_q=T, mt_compute_qperp=T
-  mt_trace_integrator='rk45_spherical', mt_step_control='cell_fraction'
-  mt_step_fraction=0.25d0, mt_yy_blend_cells=2.d0
-  mt_rk45_atol=1.d-13, mt_rk45_rtol=1.d-12, mt_rk45_tangent_rtol=1.d-9
   mt_output_prefix='shell5', mt_write_csv=T, mt_vtk_detail='full'
 /
 ```
@@ -96,10 +93,51 @@ each patch tapers from its edge with a cubic smoothstep over
 world vectors includes the weight derivative in its Jacobian. This field
 is continuous and need not preserve the discrete CT divergence constraint.
 
-Both directions are integrated in Cartesian space with RK2 or adaptive
-Cash–Karp RK45. The example gives the Yin–Yang RK45 defaults. The automatic
-step budget includes an eightfold allowance for adaptive steps across
-gradient jumps. A positive `mt_max_steps` sets a hard limit per direction.
+Both directions are integrated in Cartesian space. By default the
+Yin–Yang path uses adaptive Dormand–Prince RK45 with an eight-cell local
+step cap, position tolerances of `1.d-8` and `6.d-5`, and tangent relative
+tolerance of `1.d-3`. The blend uses two base angular cells. Startup
+output reports the selected method, controls and step budget.
+
+After tracing starts, the default recomputes a line with strict
+Cash–Karp settings when either direction fails to reach a physical boundary or a valid first-pass
+squashing factor reaches 100. For a trace longer than 128 local cell
+lengths, strict recomputation also applies when either valid log factor
+reaches 0.65, the minimum radial incidence cosine falls below 0.15, or
+the maximum relative patch-field difference reaches 0.1. Cell lengths
+are accumulated along the trace. The run reports the total number of
+lines recomputed and returns the strict products for those lines.
+
+When either squashing factor is requested, a line reaching the same
+sphere in both directions gets an intermediate Dormand–Prince check
+unless it already requires strict integration. This check uses a cap
+of `0.75` local cell lengths, position tolerances of `1.d-11` and `1.d-9`,
+and tangent relative tolerance `1.d-7`. A change in either endpoint face
+or squashing validity, a change above `0.08` in either log factor, or
+any of the strict checks above triggers a strict recomputation. The run
+reports how many lines received the intermediate check.
+
+Setting `mt_step_fraction` or any of the three RK45 tolerances explicitly
+selects Cash–Karp without automatic recomputation. A different step
+control or a positive `mt_max_steps` also selects Cash–Karp for RK45.
+With Cash–Karp, omitted integration values take the strict values shown
+below. Explicit `mt_trace_integrator='rk2'` selects RK2. A positive
+`mt_max_steps` sets a hard limit per direction.
+
+For a strict comparison of the same seeds, add this complete integration
+block inside `&magnetic_topology_list`, keeping the sampling and output
+settings from the run being checked.
+
+```fortran
+  mt_trace_integrator='rk45_spherical', mt_step_control='cell_fraction'
+  mt_step_fraction=0.25d0, mt_yy_blend_cells=2.d0
+  mt_rk45_atol=1.d-13, mt_rk45_rtol=1.d-12, mt_rk45_tangent_rtol=1.d-9
+  mt_max_steps=-1
+```
+
+For a step-size convergence check, repeat the strict run with
+`mt_step_fraction=0.125d0`. Thin high-Q features and near-grazing lines can
+be sensitive to the step size and to small shifts of the starting point.
 Length is in code units. Signed twist in turns integrates
 `B · curl(B) / (4π |B|²)` over positive arc length. The two transported
 tangent vectors define both the radial-sphere mapping and its perpendicular

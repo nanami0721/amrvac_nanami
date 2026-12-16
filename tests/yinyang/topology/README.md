@@ -46,3 +46,11 @@ expected parameter error.
   toroidal field test the weak-field and step-limit statuses.
 - Fixed CT with a nonzero frozen field and three-level GLM and CT+B1 snapshots
   compare the 2- and 4-rank results. Interior probes must reach level 3.
+- The finite-pitch helix also runs without specifying the integrator,
+  step control or tolerances. The test checks that adaptive RK45 is selected
+  and compares the four default products with the explicit strict setting.
+  Two seeds in an inclined field check that a grazing high-Q line is
+  recomputed at strict accuracy while a well-conditioned line keeps the
+  initial trace.
+  A closed dipole line checks the intermediate same-boundary repeat and
+  compares all four results with the explicit strict calculation.
