@@ -1,0 +1,66 @@
+! Uniform He abundance in a sealed hydrostatic column.
+! Build with setup.pl -d=1 -v=1. Run from an external directory.
+
+&filelist
+ base_filename='test'
+ autoconvert=.false.
+/
+&stoplist
+ time_max=1.25000000000000000e-01
+ dtmin=1.0e-15
+ final_dt_reduction=.true.
+/
+&methodlist
+ time_stepper='onestep'
+ time_integrator='Forward_Euler'
+ flux_scheme=20*'hll'
+ limiter=20*'minmod'
+/
+&boundlist
+ typeboundary_min1='symm','asymm','symm'
+ typeboundary_max1='symm','asymm','symm'
+/
+&meshlist
+ refine_max_level=1
+ block_nx1=16
+ domain_nx1=64
+ xprobmin1=0.0
+ xprobmax1=1.0
+/
+&paramlist
+ courantpar=0.4
+ dtpar=1.00000000000000002e-03
+ slowsteps=0
+/
+&hhe_list
+ hhe_model='diffusion'
+ hhe_length_unit=1.00000000000000000e+06
+ hhe_density_unit=2.22956086451253743e-12
+ hhe_velocity_unit=1.00000000000000000e+05
+ hhe_temperature=1.00000000000000000e+06
+ hhe_temperature_gradient=0.00000000000000000e+00
+ hhe_gravity=-2.74000000000000000e+02
+ hhe_delta_acceleration=0.00000000000000000e+00
+ hhe_thermal_force=.false.
+ hhe_transport='coulomb'
+ hhe_diffusivity=2.00000000000000000e+09
+ hhe_collision_frequency=0.00000000000000000e+00
+ hhe_balance='uniform_y'
+ hhe_reference_density=1.0
+ hhe_reference_y=2.42424242424242431e-01
+ hhe_probe_face=0.5
+ hhe_probe_boundaries=.true.
+ hhe_probe_all_faces=.false.
+ hhe_fixed_eos_y=-1.00000000000000000e+00
+/
+&hhe_case
+ problem='hydrostatic'
+ abundance=2.42424242424242431e-01
+ bulk_speed=0.00000000000000000e+00
+ tracer_amp=2.50000000000000014e-02
+ drift=0.00000000000000000e+00
+ potential=3.31944185010860787e-02
+ temp_contrast=0.00000000000000000e+00
+ case_density_unit=2.22956086451253743e-12
+ case_temperature=1.00000000000000000e+06
+/

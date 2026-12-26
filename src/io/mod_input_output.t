@@ -2103,6 +2103,9 @@ contains
       end if
     end if
 
+    if (version<=3.and.index(physics_type,'hhe_')==1) &
+      call mpistop('HHe restart requires a snapshot with physics/model metadata')
+
     ! From version 4 onwards, the later parts of the header must be present
     if (version > 3) then
       ! w_names (not used here)
@@ -2114,8 +2117,10 @@ contains
       ! Physics related information
       call MPI_FILE_READ(fh, phys_name, name_len, MPI_CHARACTER, st, er)
 
-      if (phys_name /= physics_type) then
-!        call mpistop("Cannot restart with a different physics type")
+      if (index(physics_type,'hhe_')==1.or.index(phys_name,'hhe_')==1) then
+        if (phys_name/=physics_type) call mpistop('HHe restart physics/model mismatch')
+        if (nw_found/=nw) call mpistop('HHe restart variable count mismatch')
+        if (any(var_names/=cons_wnames(1:nw))) call mpistop('HHe restart variable layout mismatch')
       end if
 
       call MPI_FILE_READ(fh, n_par, 1, MPI_INTEGER, st, er)
@@ -2123,6 +2128,12 @@ contains
       allocate(param_names(n_par))
       call MPI_FILE_READ(fh, params, n_par, MPI_DOUBLE_PRECISION, st, er)
       call MPI_FILE_READ(fh, param_names, name_len * n_par, MPI_CHARACTER, st, er)
+      if (index(physics_type,'hhe_')==1) then
+        if (any(param_names=='unit_length'.and.params/=unit_length).or. &
+            any(param_names=='unit_density'.and.params/=unit_density).or. &
+            any(param_names=='unit_velocity'.and.params/=unit_velocity)) &
+          call mpistop('HHe restart normalization mismatch')
+      end if
       ! Recognize the tags written by early experimental checkpoints.
       where(param_names=='wang2025_split') param_names='b1_split'
       where(param_names=='wang_nghost') param_names='b1_split_nghost'
@@ -2474,6 +2485,7 @@ contains
   !> Routine to read in snapshots (.dat files). When it cannot recognize the
   !> file version, it will automatically try the 'old' reader.
   subroutine read_snapshot
+    use mod_physics, only: physics_type
     use mod_usr_methods, only: usr_transform_w
     use mod_input_output_helper, only: count_ix
     use mod_forest
@@ -2508,6 +2520,8 @@ contains
     call MPI_BCAST(file_version,1,MPI_INTEGER,0,icomm,ierrmpi)
 
     if (all(compatible_versions /= file_version)) then
+      if (index(physics_type,'hhe_')==1) &
+        call mpistop('HHe restart requires a snapshot with physics/model metadata')
       if (mype == 0) print *, "Unknown version, trying old snapshot reader..."
       call MPI_FILE_CLOSE(file_handle,ierrmpi)
       call read_snapshot_old()

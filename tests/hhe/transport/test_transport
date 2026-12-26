@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+test_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo_root=$(cd -- "$test_dir/../../.." && pwd)
+build_root="$repo_root/../transport-build"
+mkdir -p -- "$build_root"
+build_dir=$(mktemp -d "$build_root/run.XXXXXX")
+
+cd -- "$build_dir"
+AMRVAC_DIR="$repo_root" "$repo_root/src/vacpp.pl" -d=1 -v=1 \
+  "$repo_root/src/hhe/mod_hhe_transport.t" > mod_hhe_transport.f90
+"${FC:-gfortran}" -std=f2008 -Wall -Wextra -g -O2 -fcheck=all -ffpe-trap=invalid,zero,overflow \
+  mod_hhe_transport.f90 "$test_dir/test_transport.f90" -o test_transport
+./test_transport

@@ -73,6 +73,8 @@ module mod_physics
   procedure(sub_trac_after_setdt), pointer:: phys_trac_after_setdt       => null()
   procedure(sub_get_H_speed), pointer     :: phys_get_H_speed            => null()
   procedure(sub_get_cbounds), pointer     :: phys_get_cbounds            => null()
+  !> Optional flux modification after the Riemann solve and artificial viscosity.
+  procedure(sub_modify_fv_flux), pointer :: phys_modify_fv_flux => null()
   procedure(sub_get_flux), pointer        :: phys_get_flux               => null()
   procedure(sub_e_to_ei), pointer         :: phys_e_to_ei                => null()
   procedure(sub_e_to_ei), pointer         :: phys_ei_to_e                => null()
@@ -239,6 +241,14 @@ module mod_physics
        double precision, intent(inout), optional :: cmin(ixI^S,1:number_species)
        double precision, intent(in)    :: Hspeed(ixI^S,1:number_species)
      end subroutine sub_get_cbounds
+
+     subroutine sub_modify_fv_flux(ixI^L, ixF^L, idir, qt, qdt, ds, x, wprim, wLp, wRp, f)
+       use mod_global_parameters, only: ndim, nw, nwflux
+       integer, intent(in) :: ixI^L, ixF^L, idir
+       double precision, intent(in) :: qt, qdt, ds, x(ixI^S,1:ndim)
+       double precision, intent(in) :: wprim(ixI^S,1:nw), wLp(ixI^S,1:nw), wRp(ixI^S,1:nw)
+       double precision, intent(inout) :: f(ixI^S,1:nwflux)
+     end subroutine sub_modify_fv_flux
 
      subroutine sub_get_flux(wC, w, x, ixI^L, ixO^L, idim, f)
        use mod_global_parameters

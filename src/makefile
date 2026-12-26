@@ -448,6 +448,13 @@ mod_hd_roe.o: mod_global_parameters.mod
 mod_hd_roe.o: mod_hd_phys.mod
 mod_hd_roe.o: mod_physics_roe.mod
 mod_hd_roe.o: mod_tvd.mod
+mod_hhe.o: mod_amrvac.mod
+mod_hhe.o: mod_hhe_phys.mod
+mod_hhe_phys.o: mod_comm_lib.mod
+mod_hhe_phys.o: mod_global_parameters.mod
+mod_hhe_phys.o: mod_hhe_transport.mod
+mod_hhe_phys.o: mod_limiter.mod
+mod_hhe_phys.o: mod_physics.mod
 mod_hyperdiffusivity.o: mod_geometry.mod
 mod_hyperdiffusivity.o: mod_global_parameters.mod
 mod_init_datafromfile.o: mod_global_parameters.mod

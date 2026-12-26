@@ -387,6 +387,9 @@ contains
           end do
        end if
 
+       if (associated(phys_modify_fv_flux)) &
+         call phys_modify_fv_flux(ixI^L,ixC^L,idims,qtC,qdt,dxs(idims),x,wprim,wLp,wRp,fC(ixI^S,:,idims))
+
     end do ! Next idims
     end if ! fluxes are already available on the apply pass
     b0i=0
