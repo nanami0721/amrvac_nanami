@@ -5,15 +5,28 @@ module mod_hhe_phys
   use mod_comm_lib, only: mpistop
   use mod_limiter, only: limiter_minmod
   use mod_hhe_transport, only: hhe_coulomb_drag, hhe_k04_closure, hhe_pressure_drive
+  {^IFONED
+  use mod_hhe_heat, only: hhe_heat_activate, hhe_heat_check_params, hhe_heat_set_reference, &
+      hhe_heat_face, hhe_heat_get_dt, hhe_heat_check_explicit_step, hhe_heat_source, hhe_heat_record_explicit, &
+      hhe_conduction, hhe_wall, hhe_t_left, hhe_t_right
+  }
   implicit none
   private
 
   public :: hhe_activate, hhe_temperature_at, hhe_reference_state, hhe_thermodynamics
+  {^IFONED
+  public :: hhe_state_temperature, hhe_probe_budget
+  }
   public :: rho_, mom_, rho_p_, mom_p_, rho_a_, mom_a_, hhe_two_ion
+  integer, public, protected :: e_=-1
+  logical, public, protected :: hhe_energy=.false.
 
   integer :: rho_=-1, mom_=-1, rho_p_=-1, mom_p_=-1, rho_a_=-1, mom_a_=-1
   logical :: hhe_two_ion=.false.
   integer, public, protected :: hhe_cap_count=0
+  double precision, public, protected :: hhe_delta_work=0.d0
+  double precision :: h_total_integral=0.d0, he_total_integral=0.d0, he_relative_integral=0.d0
+  double precision :: wall_mass_integral(2)=0.d0, wall_he_integral(2)=0.d0
 
   double precision, parameter :: proton_mass=1.67262192369d-27, boltzmann=1.380649d-23
   double precision, parameter :: gas_constant=boltzmann/proton_mass
@@ -25,7 +38,7 @@ module mod_hhe_phys
   double precision :: hhe_diffusivity=0.d0, hhe_collision_frequency=0.d0
   double precision :: hhe_fixed_eos_y=-1.d0, hhe_reference_density=1.d0, hhe_reference_y=0.24242424242424242d0
   double precision :: hhe_probe_face=no_probe
-  logical :: hhe_thermal_force=.false., hhe_probe_boundaries=.false., hhe_probe_all_faces=.false.
+  logical :: hhe_thermal_force=.false., hhe_probe_boundaries=.false., hhe_probe_all_faces=.false., hhe_probe_write=.true.
   double precision :: time_unit, velocity_sq, acceleration_unit, gravity
   double precision :: cell_width=0.d0
 
@@ -42,6 +55,10 @@ contains
       mom_p_=var_set_fluxvar('mp','vp')
       rho_a_=var_set_fluxvar('rhoa','rhoa')
       mom_a_=var_set_fluxvar('ma','va')
+      if (hhe_energy) then
+        physics_type='hhe_two_ion_e'
+        e_=var_set_energy()
+      end if
       iw_rho=rho_p_
       allocate(iw_mom(1))
       iw_mom(1)=mom_p_
@@ -55,8 +72,8 @@ contains
       end block
       rho_a_=var_set_fluxvar('rhoa','rhoa')
     end if
-    phys_energy=.false.
-    phys_total_energy=.false.
+    phys_energy=hhe_energy
+    phys_total_energy=hhe_energy
     nwgc=nwflux
     allocate(start_indices(1),stop_indices(1),flux_type(ndir,nw))
     start_indices=1
@@ -82,6 +99,8 @@ contains
     if (hhe_balance/='none') phys_modify_wLR => hhe_reconstruct_balance
     phys_add_source => hhe_add_source
     phys_write_info => hhe_write_info
+    call hhe_heat_activate(e_,rho_p_,mom_p_,rho_a_,mom_a_,hhe_ln_lambda)
+    call hhe_heat_set_reference(hhe_reference_state,hhe_temperature_at)
     }
   end subroutine hhe_activate
 
@@ -171,7 +190,8 @@ contains
     namelist /hhe_list/ hhe_model, hhe_transport, hhe_balance, hhe_length_unit, hhe_density_unit, &
         hhe_velocity_unit, hhe_temperature, hhe_temperature_gradient, hhe_gravity, hhe_delta_acceleration, &
         hhe_ln_lambda, hhe_diffusivity, hhe_collision_frequency, hhe_thermal_force, hhe_fixed_eos_y, &
-        hhe_reference_density, hhe_reference_y, hhe_probe_face, hhe_probe_boundaries, hhe_probe_all_faces
+        hhe_reference_density, hhe_reference_y, hhe_probe_face, hhe_probe_boundaries, hhe_probe_all_faces, &
+        hhe_probe_write, hhe_energy
 
     do j=1,size(par_files)
       open(unitpar,file=trim(par_files(j)),status='old',action='read',iostat=ierr)
@@ -182,6 +202,7 @@ contains
     end do
 
     if (hhe_model/='diffusion'.and.hhe_model/='two_ion') call mpistop('Unknown hhe_model')
+    if (hhe_energy.and.hhe_model/='two_ion') call mpistop('HHe common energy requires two_ion')
     select case(hhe_transport)
     case('coulomb','none','constant_d','constant_nu')
     case default
@@ -234,6 +255,8 @@ contains
       call mpistop('HHe requires minmod and default FV options')
     if (courantpar>0.5d0) call mpistop('HHe requires courantpar <= 0.5')
     if (aperiodB(1)) call mpistop('HHe does not support antiperiodic boundaries')
+    if (hhe_energy.and.periodB(1).and.hhe_gravity/=0.d0) &
+      call mpistop('HHe common energy requires a nonperiodic domain for constant gravity')
     if (periodB(1).and.(hhe_temperature_gradient/=0.d0.or.hhe_balance/='none')) &
       call mpistop('HHe periodic domains require constant temperature and no column reference')
     if (.not.periodB(1)) then
@@ -246,6 +269,9 @@ contains
         if (hhe_two_ion) then
           if (typeboundary(rho_p_,side)/=bc_symm.or.typeboundary(mom_a_,side)/=bc_asymm) &
             call mpistop('HHe requires even densities and odd momenta at walls')
+          if (hhe_energy) then
+            if (typeboundary(e_,side)/=bc_symm) call mpistop('HHe requires even energy at reflecting walls')
+          end if
         else
           if (typeboundary(rho_,side)/=bc_symm) call mpistop('HHe reflecting boundary requires symmetric density')
         end if
@@ -265,6 +291,7 @@ contains
     end if
 
     call hhe_set_units
+    call hhe_heat_check_params(hhe_energy,hhe_transport)
   end subroutine hhe_check_params
 
   subroutine hhe_set_units
@@ -322,6 +349,52 @@ contains
       call mpistop('HHe requires finite, positive total and nonnegative ion densities')
   end subroutine check_densities
 
+  subroutine check_pressure(pressure)
+    double precision, intent(in) :: pressure
+    if (.not.ieee_is_finite(pressure).or.pressure<=0.d0) &
+      call mpistop('HHe requires positive finite thermal pressure')
+  end subroutine check_pressure
+
+  pure double precision function ion_kinetic(rhop,rhoa,up,ua) result(kinetic)
+    double precision, intent(in) :: rhop,rhoa,up,ua
+    kinetic=0.5d0*(rhop*up**2+rhoa*ua**2)
+  end function ion_kinetic
+
+  double precision function state_pressure(w) result(pressure)
+    double precision, intent(in) :: w(:)
+    double precision :: rp,ra,up,ua
+    call densities(w,rp,ra)
+    call check_densities(rp,ra)
+    up=0.d0
+    ua=0.d0
+    if (rp>0.d0) up=w(mom_p_)/rp
+    if (ra>0.d0) ua=w(mom_a_)/ra
+    pressure=(2.d0/3.d0)*(w(e_)-ion_kinetic(rp,ra,up,ua))
+    call check_pressure(pressure)
+  end function state_pressure
+
+  pure double precision function pressure_temperature(rp,ra,pressure) result(temperature)
+    double precision, intent(in) :: rp,ra,pressure
+    temperature=pressure*velocity_sq/(gas_constant*(2.d0*rp+0.75d0*ra))
+  end function pressure_temperature
+
+  !> Kelvin from a conservative state, including the kinetic energies of both ions.
+  double precision function hhe_state_temperature(w) result(temperature)
+    double precision, intent(in) :: w(:)
+    double precision :: pressure
+    pressure=state_pressure(w)
+    temperature=pressure_temperature(w(rho_p_),w(rho_a_),pressure)
+  end function hhe_state_temperature
+
+  pure double precision function primitive_temperature(w,s) result(temperature)
+    double precision, intent(in) :: w(:),s
+    if (hhe_energy) then
+      temperature=pressure_temperature(w(rho_p_),w(rho_a_),w(e_))
+    else
+      temperature=hhe_temperature_at(s)
+    end if
+  end function primitive_temperature
+
   subroutine hhe_to_conserved(ixImin1,ixImax1,ixOmin1,ixOmax1,w,x)
     integer, intent(in) :: ixImin1,ixImax1,ixOmin1,ixOmax1
     double precision, intent(inout) :: w(ixImin1:ixImax1,nw)
@@ -332,6 +405,10 @@ contains
       call densities(w(i,:),rhop,rhoa)
       call check_densities(rhop,rhoa)
       if (hhe_two_ion) then
+        if (hhe_energy) then
+          call check_pressure(w(i,e_))
+          w(i,e_)=1.5d0*w(i,e_)+ion_kinetic(rhop,rhoa,w(i,mom_p_),w(i,mom_a_))
+        end if
         w(i,mom_p_)=w(i,mom_p_)*rhop
         w(i,mom_a_)=w(i,mom_a_)*rhoa
       else
@@ -354,6 +431,10 @@ contains
         if (rhoa>0.d0) w(i,mom_a_)=w(i,mom_a_)/rhoa
         if (rhop==0.d0) w(i,mom_p_)=w(i,mom_a_)
         if (rhoa==0.d0) w(i,mom_a_)=w(i,mom_p_)
+        if (hhe_energy) then
+          w(i,e_)=(2.d0/3.d0)*(w(i,e_)-ion_kinetic(rhop,rhoa,w(i,mom_p_),w(i,mom_a_)))
+          call check_pressure(w(i,e_))
+        end if
       else
         w(i,mom_)=w(i,mom_)/(rhop+rhoa)
       end if
@@ -395,8 +476,12 @@ contains
     integer :: i
     double precision :: rhop,rhoa
     do i=ixOmin1,ixOmax1
-      call densities(w(i,:),rhop,rhoa)
-      pth(i)=mixture_pressure(rhop,rhoa,hhe_temperature_at(x(i,1)))
+      if (hhe_energy) then
+        pth(i)=state_pressure(w(i,:))
+      else
+        call densities(w(i,:),rhop,rhoa)
+        pth(i)=mixture_pressure(rhop,rhoa,hhe_temperature_at(x(i,1)))
+      end if
     end do
   end subroutine hhe_get_pressure
 
@@ -406,7 +491,11 @@ contains
     double precision, intent(out) :: tgas(ixImin1:ixImax1)
     integer :: i
     do i=ixOmin1,ixOmax1
-      tgas(i)=hhe_temperature_at(x(i,1))/unit_temperature
+      if (hhe_energy) then
+        tgas(i)=hhe_state_temperature(w(i,:))/unit_temperature
+      else
+        tgas(i)=hhe_temperature_at(x(i,1))/unit_temperature
+      end if
     end do
   end subroutine hhe_get_temperature
 
@@ -416,7 +505,13 @@ contains
     double precision :: up,ua,c,rhop,rhoa
     call velocities(w,up,ua)
     call densities(w,rhop,rhoa)
-    if (hhe_two_ion) then
+    if (hhe_energy) then
+      ! Gershgorin bound in fractional density and temperature perturbations
+      ! and velocity perturbations scaled by 2 sqrt(kT/m_p). The electron
+      ! velocity gradient contributes drift terms in the temperature row.
+      ! Their row sum fits within the range of the two ion advection speeds.
+      c=2.d0*sqrt(sound_factor(temperature))
+    else if (hhe_two_ion) then
       ! Diagonal row sum of the ion/electron pressure Jacobian in charge density.
       ! Quasineutral electron coupling adds at most kT/m_p to the proton row.
       c=sqrt(3.d0*sound_factor(temperature))
@@ -434,8 +529,9 @@ contains
     integer :: i
     double precision :: lower,upper,temperature
     do i=ixOmin1,ixOmax1
-      temperature=hhe_temperature_at(x(i,1))
-      temperature=temperature+0.5d0*abs(hhe_temperature_gradient)*hhe_length_unit*cell_width
+      temperature=primitive_temperature(w(i,:),x(i,1))
+      if (.not.hhe_energy) &
+        temperature=temperature+0.5d0*abs(hhe_temperature_gradient)*hhe_length_unit*cell_width
       call wave_bounds(w(i,:),temperature,lower,upper)
       cmax(i)=max(-lower,upper)
     end do
@@ -449,11 +545,11 @@ contains
     double precision, intent(inout) :: cmax(ixImin1:ixImax1,number_species)
     double precision, optional, intent(inout) :: cmin(ixImin1:ixImax1,number_species)
     integer :: i
-    double precision :: temperature,ll,lr,ul,ur
+    double precision :: xf,ll,lr,ul,ur
     do i=ixOmin1,ixOmax1
-      temperature=hhe_temperature_at(0.5d0*(x(i,1)+x(i+1,1)))
-      call wave_bounds(wLp(i,:),temperature,ll,ul)
-      call wave_bounds(wRp(i,:),temperature,lr,ur)
+      xf=0.5d0*(x(i,1)+x(i+1,1))
+      call wave_bounds(wLp(i,:),primitive_temperature(wLp(i,:),xf),ll,ul)
+      call wave_bounds(wRp(i,:),primitive_temperature(wRp(i,:),xf),lr,ur)
       if (present(cmin)) then
         cmin(i,1)=min(ll,lr,0.d0)
         cmax(i,1)=max(ul,ur,0.d0)
@@ -470,7 +566,7 @@ contains
     integer :: i
     double precision :: temperature,theta,rhop,rhoa,up,ua
     do i=ixOmin1,ixOmax1
-      temperature=hhe_temperature_at(0.5d0*(x(i,1)+x(i+1,1)))
+      temperature=primitive_temperature(w(i,:),0.5d0*(x(i,1)+x(i+1,1)))
       call densities(w(i,:),rhop,rhoa)
       call velocities(w(i,:),up,ua)
       if (hhe_two_ion) then
@@ -479,6 +575,8 @@ contains
         f(i,mom_p_)=wC(i,mom_p_)*up+2.d0*rhop*theta
         f(i,rho_a_)=wC(i,mom_a_)
         f(i,mom_a_)=wC(i,mom_a_)*ua+0.75d0*rhoa*theta
+        if (hhe_energy) f(i,e_)=specific_energy(up,5.d0*theta)*f(i,rho_p_)+ &
+            specific_energy(ua,1.875d0*theta)*f(i,rho_a_)
       else
         f(i,rho_)=wC(i,mom_)
         f(i,mom_)=wC(i,mom_)*up+mixture_pressure(rhop,rhoa,temperature)
@@ -486,6 +584,11 @@ contains
       end if
     end do
   end subroutine hhe_get_flux
+
+  pure double precision function specific_energy(velocity,enthalpy) result(value)
+    double precision, intent(in) :: velocity,enthalpy
+    value=0.5d0*velocity**2+enthalpy
+  end function specific_energy
 
   !> Limit the two partial densities so the reconstructed contact stays within 0<=Y<=1.
   subroutine hhe_reconstruct_species(ixImin1,ixImax1,ixOmin1,ixOmax1,idir,w,x,wb_phi,wb_phi_face,wb_T)
@@ -522,7 +625,8 @@ contains
     double precision, intent(inout) :: wLp(ixImin1:ixImax1,nw),wRp(ixImin1:ixImax1,nw)
     type(state) :: s
     double precision :: dp(ixImin1:ixImax1), da(ixImin1:ixImax1)
-    double precision :: dx,rp,ra,rpl,ral,rpr,rar,xf
+    double precision :: dpressure(ixImin1:ixImax1)
+    double precision :: dx,rp,ra,rpl,ral,rpr,rar,xf,pressure_ref
     integer :: i, j, n
     dx=s%x(ixOmin1+1,1)-s%x(ixOmin1,1)
     do i=ixOmin1-1,ixOmax1+2
@@ -539,6 +643,8 @@ contains
       call densities(s%w(j,:),rpl,ral)
       dp(i)=rpl-rp
       da(i)=ral-ra
+      if (hhe_energy) dpressure(i)=state_pressure(s%w(j,:))- &
+          mixture_pressure(rp,ra,hhe_temperature_at(s%x(j,1)))
     end do
     do i=ixOmin1,ixOmax1
       xf=0.5d0*(s%x(i,1)+s%x(i+1,1))
@@ -554,6 +660,15 @@ contains
       if (hhe_two_ion) then
         wLp(i,rho_p_)=rpl
         wRp(i,rho_p_)=rpr
+        if (hhe_energy) then
+          pressure_ref=mixture_pressure(rp,ra,hhe_temperature_at(xf))
+          wLp(i,e_)=pressure_ref+dpressure(i)+ &
+              0.5d0*hhe_minmod(dpressure(i)-dpressure(i-1),dpressure(i+1)-dpressure(i))
+          wRp(i,e_)=pressure_ref+dpressure(i+1)- &
+              0.5d0*hhe_minmod(dpressure(i+1)-dpressure(i),dpressure(i+2)-dpressure(i+1))
+          if (wLp(i,e_)<=0.d0) wLp(i,e_)=state_pressure(s%w(i,:))
+          if (wRp(i,e_)<=0.d0) wRp(i,e_)=state_pressure(s%w(i+1,:))
+        end if
       else
         wLp(i,rho_)=rpl+ral
         wRp(i,rho_)=rpr+rar
@@ -571,21 +686,33 @@ contains
     p=sound_factor(temperature)*[rhop,0.25d0*rhoa,rhop+0.5d0*rhoa]
   end function partial_pressure
 
-  subroutine drag_rates(rho,y,temperature,nu,thermal)
+  subroutine drag_rates(rho,y,temperature,nu,thermal,gradient,q_drift,thermal_gradient)
     double precision, intent(in) :: rho,y,temperature
     double precision, intent(out) :: nu,thermal
-    double precision :: rho_si,kstar,keff,force_si,q_t(3),q_w(3)
+    double precision, optional, intent(in) :: gradient
+    double precision, optional, intent(out) :: q_drift,thermal_gradient
+    double precision :: rho_si,kstar,keff,force_si,q_t(3),q_w(3),dtds
     logical :: ok
     nu=0.d0
     thermal=0.d0
+    if (present(q_drift)) q_drift=0.d0
+    if (present(thermal_gradient)) thermal_gradient=0.d0
     if (y<=0.d0.or.y>=1.d0) return
     select case(hhe_transport)
     case('coulomb')
       rho_si=rho*hhe_density_unit
-      if (hhe_thermal_force) then
-        call hhe_k04_closure(temperature,rho_si,y,hhe_ln_lambda,hhe_temperature_gradient, &
-            kstar,keff,force_si,q_t,q_w,ok)
-        thermal=force_si/(hhe_density_unit*acceleration_unit)
+      if (hhe_thermal_force.or.(hhe_energy.and.hhe_conduction/='off')) then
+        dtds=hhe_temperature_gradient
+        if (present(gradient)) dtds=gradient
+        if (present(thermal_gradient)) then
+          call hhe_k04_closure(temperature,rho_si,y,hhe_ln_lambda,1.d0,kstar,keff,force_si,q_t,q_w,ok)
+          thermal_gradient=force_si/unit_pressure
+          thermal=thermal_gradient*hhe_length_unit*dtds
+        else
+          call hhe_k04_closure(temperature,rho_si,y,hhe_ln_lambda,dtds,kstar,keff,force_si,q_t,q_w,ok)
+          thermal=force_si/(hhe_density_unit*acceleration_unit)
+        end if
+        if (present(q_drift)) q_drift=sum(q_w)/unit_pressure
       else
         call hhe_coulomb_drag(temperature,rho_si,y,hhe_ln_lambda,keff,ok)
       end if
@@ -622,11 +749,12 @@ contains
     end_gain=step*mean_decay
   end subroutine relaxation_coefficients
 
-  subroutine face_rates(left,right,xl,xr,nu,drive,c,j_diff)
+  subroutine face_rates(left,right,xl,xr,nu,drive,c,j_diff,q_drift,thermal_gradient)
     double precision, intent(in) :: left(:),right(:),xl,xr
     double precision, intent(out) :: nu,drive,c,j_diff
+    double precision, optional, intent(out) :: q_drift,thermal_gradient
     double precision :: pl,pr,al,ar,rho,y,thermal,force,pref,temperature,yr
-    double precision :: rp_l,rp_r,ra_l,ra_r
+    double precision :: rp_l,rp_r,ra_l,ra_r,tl,tr
     call densities(left,pl,al)
     call densities(right,pr,ar)
     rho=0.5d0*(pl+al+pr+ar)
@@ -635,6 +763,8 @@ contains
     nu=0.d0
     drive=0.d0
     j_diff=0.d0
+    if (present(q_drift)) q_drift=0.d0
+    if (present(thermal_gradient)) thermal_gradient=0.d0
     if (c<=0.d0) return
     if (.not.hhe_two_ion) then
       select case(hhe_transport)
@@ -646,9 +776,15 @@ contains
       end select
     end if
     temperature=hhe_temperature_at(0.5d0*(xl+xr))
-    call drag_rates(rho,y,temperature,nu,thermal)
-    call projected_pressure(partial_pressure(pl,al,hhe_temperature_at(xl)), &
-        partial_pressure(pr,ar,hhe_temperature_at(xr)),xr-xl,y,force)
+    tl=primitive_temperature(left,xl)
+    tr=primitive_temperature(right,xr)
+    if (hhe_energy) then
+      temperature=0.5d0*(tl+tr)
+      call drag_rates(rho,y,temperature,nu,thermal,(tr-tl)/((xr-xl)*unit_length),q_drift,thermal_gradient)
+    else
+      call drag_rates(rho,y,temperature,nu,thermal)
+    end if
+    call projected_pressure(partial_pressure(pl,al,tl),partial_pressure(pr,ar,tr),xr-xl,y,force)
     if (hhe_balance=='diffusive') then
       call hhe_reference_state(xl,rp_l,ra_l)
       call hhe_reference_state(xr,rp_r,ra_r)
@@ -668,6 +804,14 @@ contains
     double precision :: pl,pr,al,ar,rho,y,c,nu,drive,j_diff,dmax,vmax
     integer :: i
     dtnew=bigdouble
+    if (hhe_energy) then
+      call hhe_heat_get_dt(w,ixImin1,ixImax1,ixOmin1,ixOmax1,ds,x,dtnew)
+      do i=ixOmin1-1,ixOmax1
+        if (wall_face(0.5d0*(x(i,1)+x(i+1,1)),ds)) cycle
+        dtnew=min(dtnew,relative_step_bound(w(i,:),w(i+1,:),x(i,1),x(i+1,1),ds))
+      end do
+      return
+    end if
     if (hhe_two_ion.or.hhe_transport=='none') return
     if (hhe_transport=='constant_d') then
       dmax=hhe_diffusivity*time_unit/hhe_length_unit**2
@@ -691,12 +835,56 @@ contains
     if (vmax>0.d0) dtnew=min(dtnew,0.4d0*ds/vmax)
   end subroutine hhe_get_dt
 
+  double precision function relative_step_bound(left,right,xl,xr,ds) result(step)
+    double precision, intent(in) :: left(:),right(:),xl,xr,ds
+    double precision :: nu,drive,c,j_diff,q_drift,thermal_gradient,temperature,theta
+    double precision :: rp,ra,y,internal,pressure_drive,relative_diffusion,displacement_rate,drift
+
+    step=bigdouble
+    call face_rates(left,right,xl,xr,nu,drive,c,j_diff,q_drift,thermal_gradient)
+    if (c<=0.d0) return
+    if (hhe_conduction=='off') q_drift=0.d0
+    rp=0.5d0*(left(rho_p_)+right(rho_p_))
+    ra=0.5d0*(left(rho_a_)+right(rho_a_))
+    y=ra/(rp+ra)
+    temperature=0.5d0*(primitive_temperature(left,xl)+primitive_temperature(right,xr))
+    theta=sound_factor(temperature)
+    internal=1.5d0*theta*(2.d0*rp+0.75d0*ra)
+    pressure_drive=1.25d0*c*theta+temperature*thermal_gradient
+    ! Frozen-coefficient composition and thermal transport from the driven
+    ! part of the step-mean drift. Subtract the internal-energy change
+    ! accompanying the composition flux when estimating temperature diffusion.
+    relative_diffusion=theta*(0.25d0+0.75d0*y+0.5d0*y*(1.d0-y)/(2.d0-y)) + &
+        abs((q_drift/c-1.25d0*theta)*pressure_drive/internal)
+    step=driven_step_bound(0.24d0*ds**2,relative_diffusion,nu)
+
+    ! Bound the fractional transport by the initial and driven drift over
+    ! the step, including the relative enthalpy and q_w contributions.
+    displacement_rate=max(y,1.d0-y)+abs(q_drift-3.125d0*c*theta)/internal
+    drift=abs(0.5d0*((left(mom_a_)-left(mom_p_))+(right(mom_a_)-right(mom_p_)))) + &
+        0.25d0*(abs(left(mom_p_)-right(mom_p_))+abs(left(mom_a_)-right(mom_a_)))
+    if (drift>0.d0) step=min(step,0.25d0*ds/(displacement_rate*drift))
+    if (drive/=0.d0) step=min(step,driven_step_bound(0.25d0*ds,displacement_rate*abs(drive),nu))
+  end function relative_step_bound
+
+  pure double precision function driven_step_bound(reservoir,coefficient,nu) result(step)
+    double precision, intent(in) :: reservoir,coefficient,nu
+    ! The step-mean response to a constant drive is at most min(dt/2,1/nu).
+    ! Each branch bounds its own product with dt, so either bound suffices.
+    step=max(sqrt(2.d0*reservoir/coefficient),reservoir*nu/coefficient)
+  end function driven_step_bound
+
   logical function wall_face(xf,ds)
     double precision, intent(in) :: xf,ds
     wall_face=.false.
     if (periodB(1)) return
     wall_face=min(abs(xf-xprobmin1),abs(xf-xprobmax1))<=1.d-8*abs(ds)
   end function wall_face
+
+  pure double precision function gravity_potential(x) result(phi)
+    double precision, intent(in) :: x
+    phi=-gravity*(x-xprobmin1)
+  end function gravity_potential
 
   subroutine hhe_modify_fv_flux(ixImin1,ixImax1,ixFmin1,ixFmax1,idir,qt,qdt,ds,x,wprim,wLp,wRp,f)
     integer, intent(in) :: ixImin1,ixImax1,ixFmin1,ixFmax1,idir
@@ -705,11 +893,13 @@ contains
     double precision, intent(inout) :: f(ixImin1:ixImax1,nwflux)
     integer :: i,cap_active
     double precision :: xf,fmass,fhe,adv,jrel,wmean,nu,drive,c,up,ua,wold,decay,mean_decay,end_gain,mean_gain
-    double precision :: j_riemann
+    double precision :: j_riemann,wphys,q_drift,q_t,tl,tr,upl,ual,upr,uar,dfhe,energy_flux
     double precision :: pl,al,pr,ar,yup,theta,min_he,max_he,j_uncapped
     logical :: wall
 
     if (.not.ieee_is_finite(qdt).or.qdt<=0.d0) call mpistop('HHe requires a positive finite step')
+    if (hhe_energy.and.hhe_conduction=='explicit'.and.dtpar>0.d0) &
+      call hhe_heat_check_explicit_step(wprim,ixImin1,ixImax1,ixFmin1+1,ixFmax1,ds,x,qdt)
     do i=ixFmin1,ixFmax1
       cap_active=0
       xf=0.5d0*(x(i,1)+x(i+1,1))
@@ -729,6 +919,9 @@ contains
       adv=yup*fmass
       jrel=0.d0
       wmean=0.d0
+      wphys=0.d0
+      q_drift=0.d0
+      energy_flux=0.d0
       if (wall) then
         fmass=0.d0
         adv=0.d0
@@ -738,6 +931,13 @@ contains
           al=ar
         end if
         theta=sound_factor(hhe_temperature_at(xf))
+        if (hhe_energy) then
+          if (abs(xf-xprobmin1)<abs(xf-xprobmax1)) then
+            theta=sound_factor(primitive_temperature(wRp(i,:),xf))
+          else
+            theta=sound_factor(primitive_temperature(wLp(i,:),xf))
+          end if
+        end if
         if (hhe_two_ion) then
           f(i,mom_p_)=2.d0*pl*theta
           f(i,mom_a_)=0.75d0*al*theta
@@ -745,7 +945,7 @@ contains
           f(i,mom_)=mixture_pressure(pl,al,hhe_temperature_at(xf))
         end if
       else
-        call face_rates(wprim(i,:),wprim(i+1,:),x(i,1),x(i+1,1),nu,drive,c,jrel)
+        call face_rates(wprim(i,:),wprim(i+1,:),x(i,1),x(i+1,1),nu,drive,c,jrel,q_drift)
         if (c>0.d0) then
           if (hhe_two_ion) then
             call velocities(wLp(i,:),up,ua)
@@ -753,11 +953,11 @@ contains
             call velocities(wRp(i,:),up,ua)
             wold=0.5d0*(wold+ua-up)
             call relaxation_coefficients(qdt,nu,decay,mean_decay,end_gain,mean_gain)
-            wmean=mean_decay*wold+mean_gain*drive
+            wphys=mean_decay*wold+mean_gain*drive
             ! Recover the relative HLL transport when collisions are weak, and
             ! suppress its numerical diffusion beyond first order in 1/nu.
             j_riemann=f(i,rho_a_)-adv
-            jrel=c*wmean+decay*(j_riemann-c*wold)
+            jrel=c*wphys+decay*(j_riemann-c*wold)
             wmean=jrel/c
           else
             wmean=jrel/c
@@ -779,6 +979,35 @@ contains
         end if
       end if
       fhe=adv+jrel
+      if (hhe_energy) then
+        if (.not.wall) then
+          call velocities(wLp(i,:),upl,ual)
+          call velocities(wRp(i,:),upr,uar)
+          up=0.5d0*(upl+upr)
+          ua=0.5d0*(ual+uar)
+          theta=sound_factor(0.5d0*(primitive_temperature(wLp(i,:),xf)+primitive_temperature(wRp(i,:),xf)))
+          dfhe=fhe-f(i,rho_a_)
+          ! The correction redistributes mass between the ion fluxes. Carry the
+          ! same corrected mass in the advective momenta, kinetic energies and
+          ! enthalpies. Zero current allocates electron enthalpy by charge flux.
+          f(i,mom_p_)=f(i,mom_p_)-dfhe*up
+          f(i,mom_a_)=f(i,mom_a_)+dfhe*ua
+          energy_flux=f(i,e_)+dfhe*(specific_energy(ua,1.875d0*theta)-specific_energy(up,5.d0*theta))
+          if (hhe_conduction/='off') energy_flux=energy_flux+q_drift*wphys
+        end if
+        if (hhe_conduction=='explicit') then
+          tl=primitive_temperature(wprim(i,:),x(i,1))
+          tr=primitive_temperature(wprim(i+1,:),x(i+1,1))
+          call densities(wprim(i,:),pl,al)
+          call densities(wprim(i+1,:),pr,ar)
+          q_t=hhe_heat_face(tl,tr,pl,al,pr,ar,xf,ds)
+          energy_flux=energy_flux+q_t
+          if (wall) call hhe_heat_record_explicit(qt,qdt,xf,q_t)
+        end if
+        ! Advance E+rho*phi conservatively. hhe_add_source converts the
+        ! increment back to E using the density change from these same faces.
+        f(i,e_)=energy_flux+gravity_potential(xf)*fmass
+      end if
       f(i,rho_a_)=fhe
       if (hhe_two_ion) then
         f(i,rho_p_)=fmass-fhe
@@ -793,15 +1022,53 @@ contains
             hhe_cap_count=hhe_cap_count+1
           end if
           if (hhe_probe_all_faces.or.abs(xf-hhe_probe_face)<=1.d-8*ds.or. &
-              (hhe_probe_boundaries.and.min(abs(xf-xprobmin1),abs(xf-xprobmax1))<=1.d-8*ds)) &
-            call record_face(qt,qdt,xf,fmass,fhe,jrel,wmean,cap_active)
+              (hhe_probe_boundaries.and.min(abs(xf-xprobmin1),abs(xf-xprobmax1))<=1.d-8*ds)) then
+            call accumulate_face(qdt,xf,ds,fmass,fhe,jrel)
+            if (hhe_probe_write) call record_face(qt,qdt,xf,fmass,fhe,jrel,wmean,cap_active,wphys,energy_flux)
+          end if
         end if
       end if
     end do
   end subroutine hhe_modify_fv_flux
 
-  subroutine record_face(qt,qdt,x,fmass,fhe,jrel,wmean,cap_active)
-    double precision, intent(in) :: qt,qdt,x,fmass,fhe,jrel,wmean
+  subroutine accumulate_face(qdt,x,ds,fmass,fhe,jrel)
+    double precision, intent(in) :: qdt,x,ds,fmass,fhe,jrel
+    integer :: side
+    if (abs(x-hhe_probe_face)<=1.d-8*ds) then
+      !$OMP ATOMIC UPDATE
+      h_total_integral=h_total_integral+qdt*(fmass-fhe)
+      !$OMP ATOMIC UPDATE
+      he_total_integral=he_total_integral+qdt*fhe
+      !$OMP ATOMIC UPDATE
+      he_relative_integral=he_relative_integral+qdt*jrel
+    end if
+    if (.not.hhe_probe_boundaries) return
+    side=0
+    if (abs(x-xprobmin1)<=1.d-8*ds) side=1
+    if (abs(x-xprobmax1)<=1.d-8*ds) side=2
+    if (side==0) return
+    !$OMP ATOMIC UPDATE
+    wall_mass_integral(side)=wall_mass_integral(side)+qdt*fmass
+    !$OMP ATOMIC UPDATE
+    wall_he_integral(side)=wall_he_integral(side)+qdt*fhe
+  end subroutine accumulate_face
+
+  !> Rank-local integrals since initialization. Both ends use the +x orientation.
+  subroutine hhe_probe_budget(he_total,he_relative,mass_left,mass_right,he_left,he_right,h_total,h_relative)
+    double precision, intent(out) :: he_total,he_relative,mass_left,mass_right,he_left,he_right
+    double precision, optional, intent(out) :: h_total,h_relative
+    he_total=he_total_integral
+    he_relative=he_relative_integral
+    mass_left=wall_mass_integral(1)
+    mass_right=wall_mass_integral(2)
+    he_left=wall_he_integral(1)
+    he_right=wall_he_integral(2)
+    if (present(h_total)) h_total=h_total_integral
+    if (present(h_relative)) h_relative=-he_relative_integral
+  end subroutine hhe_probe_budget
+
+  subroutine record_face(qt,qdt,x,fmass,fhe,jrel,wmean,cap_active,wphys,energy_flux)
+    double precision, intent(in) :: qt,qdt,x,fmass,fhe,jrel,wmean,wphys,energy_flux
     integer, intent(in) :: cap_active
     character(len=6) :: rank_string
     integer :: handle,ierr
@@ -813,8 +1080,17 @@ contains
     inquire(file=filename,exist=exists)
     open(newunit=handle,file=filename,status='unknown',position='append',action='write',iostat=ierr)
     if (ierr/=0) call mpistop('HHe cannot open face log '//trim(filename))
-    if (.not.exists) write(handle,'(a)') 'time,dt,x,mass_flux,he_flux,he_relative_flux,w_mean,cap_active'
-    write(handle,'(es25.16e3,6(a,es25.16e3),a,i1)') qt,',',qdt,',',x,',',fmass,',',fhe,',',jrel,',',wmean,',',cap_active
+    if (hhe_energy) then
+      if (.not.exists) then
+        write(handle,'(a)',advance='no') 'time,dt,x,mass_flux,he_flux,he_relative_flux,w_mean,cap_active,'
+        write(handle,'(a)') 'w_physical,energy_flux'
+      end if
+      write(handle,'(es25.16e3,6(a,es25.16e3),a,i1,2(a,es25.16e3))') &
+          qt,',',qdt,',',x,',',fmass,',',fhe,',',jrel,',',wmean,',',cap_active,',',wphys,',',energy_flux
+    else
+      if (.not.exists) write(handle,'(a)') 'time,dt,x,mass_flux,he_flux,he_relative_flux,w_mean,cap_active'
+      write(handle,'(es25.16e3,6(a,es25.16e3),a,i1)') qt,',',qdt,',',x,',',fmass,',',fhe,',',jrel,',',wmean,',',cap_active
+    end if
     close(handle)
     !$OMP END CRITICAL(hhe_face_log)
   end subroutine record_face
@@ -826,11 +1102,10 @@ contains
 
   !> A centered evaluation of p_e times the gradient of the alpha charge fraction.
   !> The opposite sign in the proton equation makes this a momentum exchange.
-  double precision function electron_path(pl,al,pr,ar,xl,xr) result(path)
-    double precision, intent(in) :: pl,al,pr,ar,xl,xr
+  double precision function electron_path(pl,al,pr,ar,xl,xr,tl,tr) result(path)
+    double precision, intent(in) :: pl,al,pr,ar,xl,xr,tl,tr
     double precision :: pe
-    pe=sound_factor(0.5d0*(hhe_temperature_at(xl)+hhe_temperature_at(xr)))* &
-        (0.5d0*(pl+pr)+0.25d0*(al+ar))
+    pe=sound_factor(0.5d0*(tl+tr))*(0.5d0*(pl+pr)+0.25d0*(al+ar))
     path=pe*(alpha_charge_fraction(pr,ar)-alpha_charge_fraction(pl,al))/(xr-xl)
   end function electron_path
 
@@ -844,10 +1119,13 @@ contains
     double precision :: pl,al,pr,ar,rp,ra,rho,y,c,rpnew,ranew,rnew,unew,mnew,wold,wfree,wfinal
     double precision :: xl,xr,ds,force_g,charge_correction,nu,thermal,pressure_ref,alpha_ref,theta_l,theta_r
     double precision :: rp_ref,ra_ref,pl_ref,al_ref,pr_ref,ar_ref,yr,relative_ref
-    double precision :: decay,mean_decay,end_gain,mean_gain
+    double precision :: decay,mean_decay,end_gain,mean_gain,tl,tr,temperature,grad_l,grad_r
+    double precision :: a_delta,wbar,work_delta,work_integral,rho_flux_change
 
     if (qsourcesplit.or.qdt==0.d0) return
     active=.true.
+    work_integral=0.d0
+    a_delta=hhe_delta_acceleration/acceleration_unit
     do i=ixOmin1,ixOmax1
       call densities(wCTprim(i,:),rp,ra)
       call densities(w(i,:),rpnew,ranew)
@@ -881,6 +1159,12 @@ contains
         cycle
       end if
 
+      if (hhe_energy) then
+        if (gravity/=0.d0) then
+          rho_flux_change=(rpnew-wCT(i,rho_p_))+(ranew-wCT(i,rho_a_))
+          w(i,e_)=w(i,e_)-gravity_potential(x(i,1))*rho_flux_change
+        end if
+      end if
       mnew=w(i,mom_p_)+w(i,mom_a_)+qdt*force_g
       unew=mnew/rnew
       if (min(rpnew,ranew)<=0.d0) then
@@ -904,14 +1188,32 @@ contains
           ar=ar_ref+ra-ra_ref
         end if
       end if
-      charge_correction=electron_path(pl,al,pr,ar,x(i-1,1),x(i+1,1))
+      tl=primitive_temperature(wCTprim(i-1,:),x(i-1,1))
+      tr=primitive_temperature(wCTprim(i+1,:),x(i+1,1))
+      charge_correction=electron_path(pl,al,pr,ar,x(i-1,1),x(i+1,1),tl,tr)
       if (hhe_balance=='diffusive') then
         call hhe_reference_state(x(i-1,1),pl_ref,al_ref)
         call hhe_reference_state(x(i+1,1),pr_ref,ar_ref)
-        relative_ref=electron_path(pl_ref,al_ref,pr_ref,ar_ref,x(i-1,1),x(i+1,1))
+        relative_ref=electron_path(pl_ref,al_ref,pr_ref,ar_ref,x(i-1,1),x(i+1,1), &
+            hhe_temperature_at(x(i-1,1)),hhe_temperature_at(x(i+1,1)))
         charge_correction=charge_correction-relative_ref+alpha_ref-yr*pressure_ref
       end if
-      call drag_rates(rho,y,hhe_temperature_at(x(i,1)),nu,thermal)
+      temperature=primitive_temperature(wCTprim(i,:),x(i,1))
+      if (hhe_energy) then
+        grad_l=(temperature-tl)/(ds*unit_length)
+        grad_r=(tr-temperature)/(ds*unit_length)
+        if (wall_face(xl,ds)) then
+          grad_l=0.d0
+          if (hhe_wall=='fixed') grad_l=2.d0*(temperature-hhe_t_left)/(ds*unit_length)
+        end if
+        if (wall_face(xr,ds)) then
+          grad_r=0.d0
+          if (hhe_wall=='fixed') grad_r=2.d0*(hhe_t_right-temperature)/(ds*unit_length)
+        end if
+        call drag_rates(rho,y,temperature,nu,thermal,0.5d0*(grad_l+grad_r))
+      else
+        call drag_rates(rho,y,temperature,nu,thermal)
+      end if
       wold=wCTprim(i,mom_a_)-wCTprim(i,mom_p_)
       ! Freeze the non-drag relative impulse of the FV update and force over this step.
       ! The conservative pressure split above includes f*p_e; +p_e grad(f) completes
@@ -922,7 +1224,22 @@ contains
       wfinal=decay*wold+mean_decay*(wfree-wold)
       w(i,mom_a_)=ranew*unew+(ranew/rnew)*rpnew*wfinal
       w(i,mom_p_)=mnew-w(i,mom_a_)
+      ! Drag and thermal force exchange kinetic and internal energy within E.
+      ! Only the imposed differential acceleration supplies external work.
+      if (hhe_energy.and.a_delta/=0.d0) then
+        wbar=mean_decay*wold+(mean_gain/qdt)*(wfree-wold)
+        work_delta=qdt*c*a_delta*wbar
+        w(i,e_)=w(i,e_)+work_delta
+        work_integral=work_integral+work_delta*ds
+      end if
     end do
+    if (hhe_energy) then
+      if (work_integral/=0.d0) then
+        !$OMP ATOMIC UPDATE
+        hhe_delta_work=hhe_delta_work+work_integral
+      end if
+      call hhe_heat_source(qdt,ixImin1,ixImax1,ixOmin1,ixOmax1,w,x,qsourcesplit,active)
+    end if
   end subroutine hhe_add_source
   }
 

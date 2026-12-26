@@ -6,25 +6,27 @@ Cartesian coordinates, and call `hhe_activate()` from `usr_init`. Set
 `time_integrator='Forward_Euler'`, `limiter='minmod'`, and
 `flux_scheme='hll'` or `'tvdlf'`. Use the global timestep with
 `courantpar <= 0.5` and the default FV options. Periodicity applies to all
-flux variables. Sealed ends use symmetric density and antisymmetric
-momentum ghosts, or user-defined ghosts for all flux variables. Their
+flux variables. Sealed ends use symmetric density, antisymmetric
+momentum, and symmetric total energy when that variable is active.
+The alternative is user-defined ghosts for all flux variables. The
 numerical H and He fluxes are both zero. The wall momentum flux retains
 thermal pressure.
 
 ## State, units, and forces
 
-`hhe_model` in `&hhe_list` selects the state layout at startup.
+`hhe_model` and `hhe_energy` in `&hhe_list` select the state layout at startup.
 
 | Model | Conserved variables | Primitive variables | Public slot indices |
 | --- | --- | --- | --- |
 | `diffusion` | `rho, m1, rhoa` | `rho, v1, rhoa` | `rho_, mom_, rho_a_` |
-| `two_ion` | `rhop, mp, rhoa, ma` | `rhop, vp, rhoa, va` | `rho_p_, mom_p_, rho_a_, mom_a_` |
+| `two_ion`, `hhe_energy=.false.` (default) | `rhop, mp, rhoa, ma` | `rhop, vp, rhoa, va` | `rho_p_, mom_p_, rho_a_, mom_a_` |
+| `two_ion`, `hhe_energy=.true.` | `rhop, mp, rhoa, ma, e` | `rhop, vp, rhoa, va, p` | `rho_p_, mom_p_, rho_a_, mom_a_, e_` |
 
 Here `rhop` and `rhoa` are proton and alpha mass densities. The electron
 number density is $n_e=n_p+2n_\alpha$. The electron velocity is
 $u_e=(n_pu_p+2n_\alpha u_\alpha)/n_e$ from zero parallel current.
-There is no electron inertia or evolved energy. All species have the
-same prescribed temperature, and the total pressure is
+Electrons have negligible inertia, and all species share one temperature.
+The total pressure is
 $p=k_B T(2n_p+3n_\alpha)$. Thus $c_T^2=(k_B T/m_p)(2-5Y/4)$ for a
 fixed mixture at He mass fraction $Y$. The two-ion Riemann solver uses
 a conservative bound on the coupled ion/electron pressure speeds.
@@ -32,25 +34,25 @@ a conservative bound on the coupled ion/electron pressure speeds.
 The length, mass-density, and velocity scales are `hhe_length_unit`
 [m], `hhe_density_unit` [kg m⁻³], and `hhe_velocity_unit` [m s⁻¹].
 They default to 1. Pressure is in units of $\rho_0 v_0^2$ and time in
-units of $L_0/v_0$. `hhe_temperature` [K] sets the temperature at
-coordinate zero and `hhe_temperature_gradient` [K m⁻¹] sets a linear
-profile. A periodic run uses constant temperature. The same profile
-is evaluated at cell centers for the pressure gradients and at the
-face for pressure, wave speeds, and transport coefficients.
+units of $L_0/v_0$. `hhe_temperature` [K] sets the reference temperature
+at coordinate zero and `hhe_temperature_gradient` [K m⁻¹] sets a linear
+reference profile. With prescribed temperature, the dynamics evaluate
+this profile at centers and faces. Periodic domains require a constant
+reference temperature and admit spatially varying evolved temperature.
 `hhe_gravity` and `hhe_delta_acceleration` are in m s⁻². Gravity acts
 on the total mass and the differential acceleration acts as equal and
 opposite forces of magnitude $C\,\Delta a$, where
 $C=\rho Y(1-Y)$. Restart snapshots identify the model, variable layout
-and normalization, which must match the new run.
+and normalization, which must match the new run. The common-energy
+snapshot physics name is `hhe_two_ion_e`.
 
-The temperature is maintained externally. The Coulomb and K04 closures
-assume a fully ionized mixture with linearized drag and slow heat-flux
-moment evolution. Check that the local relative drift is subthermal
+The Coulomb and K04 closures assume a fully ionized mixture, linearized
+drag and fast local equilibration of the heat-flow moments.
+Check that the local relative drift is subthermal
 and the collision mean free path is small compared with the temperature
 and density scale lengths in physical applications. The terminal model
 also requires the drift relaxation time to be short compared with the
-flow evolution time. Heat conduction, heating, ionization, and energy
-exchange with the temperature reservoir are outside this evolution.
+flow evolution time.
 
 ## Flux and source update
 
@@ -96,6 +98,56 @@ and thermal-force tests. `hhe_reference_density` and
 He mass fraction at coordinate zero. `hhe_reference_state` evaluates
 its ion densities at a code coordinate.
 
+## Evolved common energy
+
+Initialize primitive slot `e_` with the total pressure in code units
+and call `phys_to_conserved` to store
+$E=\tfrac12(\rho_pu_p^2+\rho_\alpha u_\alpha^2)+\tfrac32p$.
+`hhe_thermodynamics` provides SI number densities and the pressure
+from the reference temperature for initial conditions.
+`hhe_state_temperature(wcell)` returns kelvin from a conserved
+cell. The pressure perturbation relative to the reference column
+is limited along with the species-density perturbations.
+
+The energy flux carries both ion kinetic energies and the enthalpy
+$\tfrac52\sum_{j=p,\alpha,e}p_j u_j$. The numerical correction to
+the ion mass flux also corrects the advective momentum and energy
+fluxes. The electron enthalpy follows the ion charge flux.
+The characteristic-speed bounds extend the range of the two ion
+velocities by $2\sqrt{k_BT/m_p}$ on each side. Adaptive steps also
+limit the explicitly transported relative enthalpy and drift heat.
+
+Drag converts relative kinetic energy to heat at fixed total energy.
+The imposed difference in acceleration supplies work from the
+physical step-mean drift. With static gravity the face update carries
+$F_E+\Phi F_\rho$, where $\Phi=-g_\parallel(s-s_{\mathrm{left}})$.
+Subtracting the cell potential times the change in local mass recovers
+the stored $E$. The integral of $E+\rho\Phi$ balances wall heat input
+and external sources. Common energy with nonzero constant gravity
+requires a sealed domain.
+
+The optional `&hhe_heat_list` controls heat flux and volume sources.
+
+| Key | Choices or units |
+| --- | --- |
+| `hhe_conduction` | `off` (default), `explicit`, `sts` (RKL2) |
+| `hhe_wall` | `adiabatic` (default) or `fixed` at sealed ends |
+| `hhe_t_left`, `hhe_t_right` | Positive fixed wall temperatures in K |
+| `hhe_cooling` | Enables fixed `Dere_corona` losses normalized by $n_e n_p$ |
+| `hhe_heating` | `off` (default), `constant`, `initial_cooling` |
+| `hhe_heating_rate` | Constant volumetric heating in W m⁻³ |
+
+Both conduction methods use the K04 temperature-gradient heat flux.
+Enabling conduction also enables the paired K04 thermal force and
+drift correction to momentum. The heat flux proportional to drift
+uses the physical step-mean relative speed in the finite-volume
+update. Fixed walls impose zero species mass flux and evaluate the
+temperature-gradient heat flux over a half-cell distance. Adiabatic
+walls impose zero total heat flux. A fixed explicit step is checked
+against the conductive stability limit. Volume heating and cooling
+use adaptive steps. `initial_cooling` fixes the heating to the
+loss rate of the analytic reference column evaluated at startup.
+
 ## Transport options and diagnostics
 
 | Key | Choices or units |
@@ -123,6 +175,21 @@ code units. Integrate `he_flux * dt` for the signed net He mass
 crossing per unit area. `he_relative_flux` is the correction to the
 upwind mixture carriage. `w_mean` is the corresponding effective
 relative speed and `cap_active` reports an applied donor cap.
+Common-energy probes also record `w_physical` before the Riemann
+and donor-cap corrections and `energy_flux` through the finite-volume
+faces. This flux includes explicit conduction when used. RKL2 wall
+heat is accumulated separately.
+
+Set `hhe_probe_write=.false.` to accumulate budgets without writing
+face CSV. `hhe_probe_budget` returns rank-local time integrals
+of the selected face's total and relative He flux, plus total mass
+and He mass fluxes at both walls if they are probed. Both wall mass
+fluxes are oriented in the positive coordinate direction.
+The optional final arguments return total and relative H fluxes at
+the selected face. `hhe_delta_work` is the rank-local integrated
+energy supplied by the differential test force. These integrals
+start afresh on restart. Heat budgets, including each wall's inward
+heat, are available from `hhe_heat_budget` in `mod_hhe_heat`.
 
 The public read-only integer `hhe_cap_count` counts applied donor caps
 on owned faces, whether or not those faces are probed. Each MPI rank

@@ -450,8 +450,15 @@ mod_hd_roe.o: mod_physics_roe.mod
 mod_hd_roe.o: mod_tvd.mod
 mod_hhe.o: mod_amrvac.mod
 mod_hhe.o: mod_hhe_phys.mod
+mod_hhe_heat.o: mod_comm_lib.mod
+mod_hhe_heat.o: mod_global_parameters.mod
+mod_hhe_heat.o: mod_hhe_transport.mod
+mod_hhe_heat.o: mod_physics.mod
+mod_hhe_heat.o: mod_radloss_tables.mod
+mod_hhe_heat.o: mod_supertimestepping.mod
 mod_hhe_phys.o: mod_comm_lib.mod
 mod_hhe_phys.o: mod_global_parameters.mod
+mod_hhe_phys.o: mod_hhe_heat.mod
 mod_hhe_phys.o: mod_hhe_transport.mod
 mod_hhe_phys.o: mod_limiter.mod
 mod_hhe_phys.o: mod_physics.mod

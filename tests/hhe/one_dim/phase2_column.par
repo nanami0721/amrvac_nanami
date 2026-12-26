@@ -1,0 +1,82 @@
+! Common-energy H-He column for 0.4 s with sealed fixed-temperature ends.
+! Run from an external directory with the one-dimensional H-He executable.
+! Change hhe_conduction to 'sts' and phase2_max_dt to 0.006 for a short RKL2 comparison.
+
+&filelist
+ base_filename='test'
+ autoconvert=.false.
+/
+&stoplist
+ time_max=4.00000000000000008e-02
+ dtmin=1.0e-15
+ final_dt_reduction=.true.
+/
+&methodlist
+ time_stepper='onestep'
+ time_integrator='Forward_Euler'
+ flux_scheme=20*'hll'
+ limiter=20*'minmod'
+/
+&boundlist
+ typeboundary_min1='symm','asymm','symm','asymm','symm'
+ typeboundary_max1='symm','asymm','symm','asymm','symm'
+/
+&meshlist
+ refine_max_level=1
+ block_nx1=16
+ domain_nx1=64
+ xprobmin1=0.0
+ xprobmax1=1.0
+/
+&paramlist
+ courantpar=0.4
+ dtpar=-1.00000000000000000e+00
+ slowsteps=0
+/
+&hhe_list
+ hhe_energy=.true.
+ hhe_probe_write=.false.
+ hhe_model='two_ion'
+ hhe_length_unit=1.00000000000000000e+06
+ hhe_density_unit=2.26368129070435536e-12
+ hhe_velocity_unit=1.00000000000000000e+05
+ hhe_temperature=9.85000000000000000e+05
+ hhe_temperature_gradient=2.99999999999999989e-02
+ hhe_gravity=-2.74000000000000000e+02
+ hhe_delta_acceleration=0.00000000000000000e+00
+ hhe_thermal_force=.true.
+ hhe_transport='coulomb'
+ hhe_diffusivity=2.00000000000000000e+09
+ hhe_collision_frequency=0.00000000000000000e+00
+ hhe_balance='uniform_y'
+ hhe_reference_density=1.0
+ hhe_reference_y=2.42424242424242431e-01
+ hhe_probe_face=0.5
+ hhe_probe_boundaries=.true.
+ hhe_probe_all_faces=.false.
+ hhe_fixed_eos_y=-1.00000000000000000e+00
+/
+&hhe_case
+ density_amp=1.00000000000000008e-05
+ temperature_amp=0.00000000000000000e+00
+ phase2_max_dt=0.00000000000000000e+00
+ phase2_sample_dt=1.00000000000000002e-02
+ phase2_dt_factor=1.00000000000000000e+00
+ problem='hydrostatic'
+ abundance=2.42424242424242431e-01
+ bulk_speed=0.00000000000000000e+00
+ tracer_amp=2.50000000000000014e-02
+ drift=0.00000000000000000e+00
+ potential=3.36999172599858690e-02
+ temp_contrast=3.04568527918781737e-02
+ case_density_unit=2.26368129070435536e-12
+ case_temperature=9.85000000000000000e+05
+/
+&hhe_heat_list
+ hhe_conduction='explicit'
+ hhe_wall='fixed'
+ hhe_t_left=9.85000000000000000e+05
+ hhe_t_right=1.01500000000000000e+06
+ hhe_cooling=.false.
+ hhe_heating='off'
+/
