@@ -3,7 +3,7 @@ module mod_hhe_heat
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   use mod_comm_lib, only: mpistop
   use mod_global_parameters
-  use mod_hhe_transport, only: hhe_k04_closure, hhe_response, hhe_k04_2t, hhe_exchange
+  use mod_hhe_transport, only: hhe_k04_closure, hhe_response, hhe_k04_2t, hhe_exchange, hhe_moments
   use mod_physics, only: phys_refresh_after_sts
   use mod_radloss_tables, only: n_Dere, t_Dere, l_Dere_corona
   use mod_supertimestepping, only: sts_init, add_sts_method, set_error_handling_to_head, sts_app_id, &
@@ -20,6 +20,7 @@ module mod_hhe_heat
   double precision, public, protected :: hhe_electron_fraction=1.d0,hhe_exchange_scale=1.d0
   double precision :: exchanged=0.d0
   double precision, allocatable :: old_difference(:,:)
+  logical, public :: hhe_ion_only=.false.
   integer :: ee_index=-1
   public :: hhe_heat_source, hhe_heat_cell_rates, hhe_heat_budget, hhe_dere_loss, hhe_sts_stats
 
@@ -178,8 +179,13 @@ contains
     ! 2T uses a full post-FV step followed by the forced exchange solve.
     nenergy=1
     if (ee_index>0) then
-      if (sourcetype_sts/=sourcetype_sts_after) call mpistop('HHe 2T requires sourcetype_sts=1')
-      actual_type=sourcetype_sts_after
+      if (hhe_ion_only) then
+        if (sourcetype_sts/=sourcetype_sts_split) call mpistop('I requires sourcetype_sts=2')
+        actual_type=sourcetype_sts_split
+      else
+        if (sourcetype_sts/=sourcetype_sts_after) call mpistop('HHe 2T requires sourcetype_sts=1')
+        actual_type=sourcetype_sts_after
+      end if
       nenergy=2
     end if
     call add_sts_method(hhe_sts_get_dt,hhe_sts_rhs,energy_index,nenergy,energy_index,nenergy,.false.)
@@ -316,6 +322,7 @@ contains
     type(hhe_response) :: res
     logical :: ok
     integer :: side
+    type(hhe_moments) :: kernel
     side=wall_side(xf,ds)
     flux=0.d0
     bound=0.d0
@@ -341,6 +348,14 @@ contains
       ra=0.5d0*(left(ra_index)+right(ra_index))
     end select
     tf=0.5d0*(tl+tr)
+    if (hhe_ion_only) then
+      ! Only the gradient part of the algebraic electron row participates in RKL2.
+      call hhe_k04_2t(tf(1),tf(2),(rp+ra)*unit_density,ra/(rp+ra),coulomb_log,res,ok,kernel)
+      if (.not.ok) call mpistop('Bad electron row for I')
+      bound(2)=kernel%beta(3)/kernel%mat(3,3)/(dist*unit_length*unit_pressure*unit_velocity)
+      flux(2)=-bound(2)*(tr(2)-tl(2))
+      return
+    end if
     call hhe_k04_2t(tf(1),tf(2),(rp+ra)*unit_density,ra/(rp+ra),coulomb_log,res,ok)
     if (.not.ok) call mpistop('Bad 2T face response')
     k(1,:)=-sum(res%flow(1:2,1:2),dim=1)

@@ -1,7 +1,8 @@
 ! Smooth-flow acceptance driver for the 1T and 2T H-He modes.
 module mod_usr
   use mod_hhe, only: hhe_activate,hhe_energy,hhe_two_ion,hhe_two_temperature,rho_p_,mom_p_,rho_a_,mom_a_,e_,ee_, &
-                     hhe_cap_count,hhe_temperatures,hhe_probe_budget,hhe_work_budget,hhe_delta_work
+                     hhe_cap_count,hhe_temperatures,hhe_probe_budget,hhe_work_budget,hhe_delta_work, &
+                     hhe_closure,qp_,qa_,qe_
   use mod_hhe_heat, only: hhe_user_heating,hhe_sts_stats,hhe_heat_budget,hhe_electron_budget
   use mod_physics, only: phys_to_conserved,phys_to_primitive
   use mod_geometry, only: set_coordinate_system
@@ -45,15 +46,19 @@ contains
     double precision,intent(in):: x(ixG^S,1:ndim)
     double precision,intent(inout):: w(ixG^S,1:nw)
     integer :: i
-    double precision :: dens,ti,te,phi,fac,pe,cf
+    double precision :: dens,ti,te,phi,fac,pe,cf,ang,q0(3),u0,dr
     cf=kb0/(mp0*unit_velocity**2)
     do i=ixmin1,ixmax1
+      ang=2.d0*acos(-1.d0)*x(i,1)/xprobmax1
+      u0=0.d0
+      q0=0.d0
+      dr=drift0
       select case(problem)
       case('periodic')
         ti=1.d6*(1.d0-eps_mode*cos(2.d0*acos(-1.d0)*x(i,1)/xprobmax1))
         te=ti
         dens=1.d6/ti
-      case('box','pulse')
+      case('box','pulse','prepared','flux','wave','compress')
         ti=ti0
         te=te0
         dens=1.d0
@@ -68,8 +73,22 @@ contains
       end select
       w(i,rho_p_)=dens*(1.d0-y0)
       w(i,rho_a_)=dens*y0
-      w(i,mom_p_)=-y0*drift0/unit_velocity
-      w(i,mom_a_)=(1.d0-y0)*drift0/unit_velocity
+      select case(problem)
+      case('prepared')
+        ! Background 1 MK, np=1e15, r=0.08, lnLambda=20.
+        q0=drift0*[-0.008726496690398494d0,0.0001555843365030366d0,-0.004214144032309551d0]
+      case('flux')
+        q0=[1.d0,-0.025d0,-5.d0]
+      case('wave')
+        te=te+eps_mode*te*cos(ang)
+      case('compress')
+        u0=2500.d0+900.d0*sin(ang)
+        dr=450.d0*cos(ang)
+        q0=[2.d0,-0.04d0,-12.d0]*(1.d0+0.4d0*cos(ang))
+      end select
+      if (qp_>0) w(i,qp_:nw)=q0(1:nw-6)/(unit_pressure*unit_velocity)
+      w(i,mom_p_)=(u0-y0*dr)/unit_velocity
+      w(i,mom_a_)=(u0+(1.d0-y0)*dr)/unit_velocity
       pe=cf*dens*(1.d0-0.5d0*y0)*te
       w(i,e_)=cf*dens*(1.d0-0.75d0*y0)*ti+pe
       if (hhe_two_temperature) w(i,ee_)=pe
@@ -100,14 +119,17 @@ contains
   subroutine prepare()
     character(40) :: fname
     double precision :: test(1,nw),original(1,nw),pos(1,1),t(2)
-    if (.not.hhe_two_ion.or..not.hhe_energy.or.nw/=merge(6,5,hhe_two_temperature).or. &
+    if (.not.hhe_two_ion.or..not.hhe_energy.or. &
+        nw/=merge(9,merge(8,merge(6,5,hhe_two_temperature),hhe_closure=="I"),hhe_closure=="D").or. &
         any([rho_p_,mom_p_,rho_a_,mom_a_,e_]/=[1,2,3,4,5])) call mpistop('Check HHe layout')
     if (abs(unit_length-1.d6)>1.d-8.or.abs(unit_velocity-1.d5)>1.d-8.or. &
         sample_s<=0.d0.or.step_s<=0.d0) call mpistop('Check test units')
     if (hhe_two_temperature) then
       if (ee_/=6) call mpistop('Unexpected ee slot')
       pos=0.d0
-      test(1,:)=[0.7d0,-0.3d0,0.3d0,0.4d0,2.1d0,0.6d0]
+      test=0.d0
+      if (nw>6) test(1,7:nw)=0.025d0
+      test(1,1:6)=[0.7d0,-0.3d0,0.3d0,0.4d0,2.1d0,0.6d0]
       original=test
       call phys_to_conserved(1,1,1,1,test,pos)
       t=hhe_temperatures(test(1,:),.false.)
@@ -138,7 +160,7 @@ contains
     integer,intent(in):: iit
     double precision,intent(in):: qt
     integer :: n,ig,i,cycles,stages
-    double precision :: t,stage_min,dat(7,ixMlo1:ixMhi1),face(8),heat(5),walls(2),ex,work(4)
+    double precision :: t,stage_min,dat(max(7,nw+1),ixMlo1:ixMhi1),face(8),heat(5),walls(2),ex,work(4)
     if (.not.ready.or.prev_it==iit) return
     t=qt*unit_time
     if (prev_it>=0) then

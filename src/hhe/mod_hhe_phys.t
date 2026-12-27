@@ -5,12 +5,13 @@ module mod_hhe_phys
   use mod_comm_lib, only: mpistop
   use mod_limiter, only: limiter_minmod
   use mod_hhe_transport, only: hhe_coulomb_drag, hhe_k04_closure, hhe_pressure_drive, &
-      hhe_response, hhe_k04_2t, hhe_electron_work
+      hhe_response, hhe_k04_2t, hhe_electron_work, hhe_moments, hhe_dynamic_rhs
   {^IFONED
   use mod_hhe_heat, only: hhe_heat_activate, hhe_heat_check_params, hhe_heat_set_reference, &
       hhe_heat_face, hhe_heat_get_dt, hhe_heat_check_explicit_step, hhe_heat_source, hhe_heat_record_explicit, &
       hhe_conduction, hhe_wall, hhe_t_left, hhe_t_right, hhe_te_left, hhe_te_right, hhe_temperatures, &
-      hhe_heat_face_2t, hhe_save_difference, hhe_relax_after
+      hhe_heat_face_2t, hhe_save_difference, hhe_relax_after, hhe_ion_only, hhe_heating, hhe_cooling, &
+      hhe_exchange_scale, hhe_electron_fraction, hhe_user_heating
   }
   implicit none
   private
@@ -23,6 +24,10 @@ module mod_hhe_phys
   integer, public, protected :: e_=-1, ee_=-1
   logical, public, protected :: hhe_energy=.false., hhe_two_temperature=.false.
   character(len=16), public, protected :: hhe_work_mode='kinetic'
+  integer, public, protected :: qp_=-1,qa_=-1,qe_=-1
+  character(len=1), public, protected :: hhe_closure='C'
+  logical :: dynamic=.false., hhe_full_hll=.false.
+  double precision :: hhe_q_inertia=1.d0
   double precision :: collision_budget(4)=0.d0
 
   integer :: rho_=-1, mom_=-1, rho_p_=-1, mom_p_=-1, rho_a_=-1, mom_a_=-1
@@ -65,7 +70,16 @@ contains
         if (hhe_two_temperature) then
           physics_type='hhe_two_ion_2t'
           ee_=var_set_fluxvar('ee','pe')
-          phys_global_source_after=>hhe_relax_after
+          dynamic=hhe_closure/='C'
+          hhe_ion_only=hhe_closure=='I'
+          if (dynamic) then
+            physics_type='hhe_2t_'//hhe_closure
+            qp_=var_set_fluxvar('qp','qp')
+            qa_=var_set_fluxvar('qa','qa')
+            if (.not.hhe_ion_only) qe_=var_set_fluxvar('qe','qe')
+          else
+            phys_global_source_after=>hhe_relax_after
+          end if
         end if
       end if
       iw_rho=rho_p_
@@ -200,7 +214,8 @@ contains
         hhe_velocity_unit, hhe_temperature, hhe_temperature_gradient, hhe_gravity, hhe_delta_acceleration, &
         hhe_ln_lambda, hhe_diffusivity, hhe_collision_frequency, hhe_thermal_force, hhe_fixed_eos_y, &
         hhe_reference_density, hhe_reference_y, hhe_probe_face, hhe_probe_boundaries, hhe_probe_all_faces, &
-        hhe_probe_write, hhe_energy, hhe_two_temperature, hhe_work_mode
+        hhe_probe_write, hhe_energy, hhe_two_temperature, hhe_work_mode, &
+        hhe_closure, hhe_full_hll, hhe_q_inertia
 
     do j=1,size(par_files)
       open(unitpar,file=trim(par_files(j)),status='old',action='read',iostat=ierr)
@@ -210,6 +225,10 @@ contains
       close(unitpar)
     end do
 
+    if (hhe_closure/='C'.and.hhe_closure/='D'.and.hhe_closure/='I') call mpistop('Unknown HHe closure')
+    if (hhe_closure/='C'.and..not.hhe_two_temperature) call mpistop('Dynamic q requires HHe 2T')
+    if (.not.ieee_is_finite(hhe_q_inertia).or.hhe_q_inertia<=0.d0.or.hhe_q_inertia>1.d0) &
+      call mpistop('Bad diagnostic inertia')
     if (hhe_model/='diffusion'.and.hhe_model/='two_ion') call mpistop('Unknown hhe_model')
     if (hhe_energy.and.hhe_model/='two_ion') call mpistop('HHe common energy requires two_ion')
     if (hhe_two_temperature) then
@@ -265,8 +284,18 @@ contains
     double precision :: xmin, xmax, dx
     if (.not.slab_uniform.or.refine_max_level/=1.or.stagger_grid.or.yinyang_enabled.or.local_timestep) &
       call mpistop('HHe requires a uniform fixed Cartesian grid and a global timestep')
-    if (t_stepper/=onestep.or.t_integrator/=Forward_Euler) &
+    if (dynamic) then
+      if (t_stepper/=threestep.or.t_integrator/=ssprk3.or.dtpar>0.d0) call mpistop('Use adaptive SSPRK3')
+      if (.not.periodB(1).or.nghostcells<2.or.hhe_delta_acceleration/=0.d0.or.hhe_work_mode/='kinetic') &
+        call mpistop('Dynamic HHe needs periodic kinetic setup')
+      if (hhe_cooling.or.(hhe_heating/='off'.and.hhe_heating/='user').or.hhe_exchange_scale/=1.d0) &
+        call mpistop('Bad dynamic HHe heat options')
+      if ((hhe_ion_only.and.hhe_conduction/='sts').or.(.not.hhe_ion_only.and.hhe_conduction/='off')) &
+        call mpistop('Use STS for I only')
+      if (hhe_full_hll.and.(hhe_ion_only.or.flux_method(1)/=fs_hll)) call mpistop('Full HLL test only with D+HLL')
+    else if (t_stepper/=onestep.or.t_integrator/=Forward_Euler) then
       call mpistop('HHe requires onestep Forward_Euler')
+    end if
     if (flux_method(1)/=fs_hll.and.flux_method(1)/=fs_tvdlf) call mpistop('HHe requires HLL or TVDLF')
     if (type_limiter(1)/=limiter_minmod.or.any(loglimit(1:nw)).or.H_correction.or.fix_small_values.or. &
         ppm_avisc>0.d0.or.flux_adaptive_diffusion) &
@@ -554,6 +583,11 @@ contains
     else
       c=sqrt(sound_factor(temperature)*(2.d0-1.25d0*eos_fraction(rhoa/(rhop+rhoa))))
     end if
+    if (dynamic) then
+      if (.not.hhe_ion_only) &
+        c=max(c,1.45d0*sqrt(1836.153d0*sound_factor(maxval(hhe_temperatures(w,.true.)))))
+      c=(c+abs(ua-up))/sqrt(hhe_q_inertia)
+    end if
     lower=min(up,ua)-c
     upper=max(up,ua)+c
   end subroutine wave_bounds
@@ -601,6 +635,17 @@ contains
     double precision, intent(out) :: f(ixImin1:ixImax1,nwflux)
     integer :: i
     double precision :: temperature,theta,rhop,rhoa,up,ua,t(2),ue
+    if (dynamic) then
+      if (hhe_full_hll) then
+        do i=ixOmin1,ixOmax1
+          call moment_flux(w(i,:),f(i,:))
+        end do
+      else
+        ! Replaced at every face by hhe_modify_fv_flux after the Riemann step.
+        f(ixOmin1:ixOmax1,:)=0.d0
+      end if
+      return
+    end if
     do i=ixOmin1,ixOmax1
       temperature=primitive_temperature(w(i,:),0.5d0*(x(i,1)+x(i+1,1)))
       call densities(w(i,:),rhop,rhoa)
@@ -888,6 +933,12 @@ contains
     double precision :: pl,pr,al,ar,rho,y,c,nu,drive,j_diff,dmax,vmax
     integer :: i
     dtnew=bigdouble
+    if (dynamic) then
+      do i=ixOmin1,ixOmax1
+        dtnew=min(dtnew,moment_step(w(i,:)))
+      end do
+      return
+    end if
     if (hhe_energy) then
       call hhe_heat_get_dt(w,ixImin1,ixImax1,ixOmin1,ixOmax1,ds,x,dtnew)
       do i=ixOmin1-1,ixOmax1
@@ -989,6 +1040,10 @@ contains
     double precision :: t(2),qe_drift,eflux,flux(2),bound(2)
     logical :: wall
 
+    if (dynamic) then
+      if (.not.hhe_full_hll) call smooth_flux(ixImin1,ixImax1,ixFmin1,ixFmax1,wprim,f)
+      return
+    end if
     if (.not.ieee_is_finite(qdt).or.qdt<=0.d0) call mpistop('HHe requires a positive finite step')
     if (hhe_energy.and.hhe_conduction=='explicit'.and.dtpar>0.d0) &
       call hhe_heat_check_explicit_step(wprim,ixImin1,ixImax1,ixFmin1+1,ixFmax1,ds,x,qdt)
@@ -1241,6 +1296,130 @@ contains
 
   !> Integrated electron compression, electron work, total collision work,
   !> and the change in kinetic energy due to the actual momentum correction.
+  ! Smooth, uniform periodic dynamics. Primitive pressures are p_tot and p_e.
+  ! Heat variables are q/(unit_pressure*unit_velocity) in both representations.
+  subroutine local_kernel(z,t,res,k)
+    double precision, intent(in) :: z(:),t(2)
+    type(hhe_response), intent(out) :: res
+    type(hhe_moments), intent(out) :: k
+    double precision :: rho
+    logical :: valid
+    rho=z(rho_p_)+z(rho_a_)
+    call hhe_k04_2t(t(1),t(2),rho*unit_density,z(rho_a_)/rho,hhe_ln_lambda,res,valid,k)
+    if (.not.valid) call mpistop('Invalid dynamic K04 state')
+  end subroutine local_kernel
+
+  double precision function moment_step(z) result(step)
+    double precision, intent(in) :: z(:)
+    double precision :: t(2),rate,c,rel,nu
+    type(hhe_response) :: res
+    type(hhe_moments) :: k
+    integer :: n
+    t=hhe_temperatures(z,.true.)
+    call local_kernel(z,t,res,k)
+    n=nw-6
+    rate=maxval(sum(abs(k%mat(1:n,:)),dim=2))/hhe_q_inertia
+    c=unit_density*z(rho_p_)*z(rho_a_)/(z(rho_p_)+z(rho_a_))
+    rel=(res%pair(1,2)+res%pair(1,3)*(res%b(1)-res%b(3))**2+res%pair(2,3)*(res%b(2)-res%b(3))**2)/c
+    nu=res%exchange*(t(1)/sum(res%pressure(1:2))+t(2)/res%pressure(3))/1.5d0
+    ! Accuracy margin for coupled relaxation. The hyperbolic CFL is imposed separately.
+    step=0.60d0/(unit_time*max(rate,rel,nu))
+  end function moment_step
+
+  subroutine moment_flux(z,flux)
+    double precision, intent(in) :: z(:)
+    double precision, intent(out) :: flux(:)
+    double precision :: vel(3),q(3),pi_i,pp,pa,pe,rp,ra,scale,t(2)
+    type(hhe_response) :: res
+    type(hhe_moments) :: k
+    rp=z(rho_p_)
+    ra=z(rho_a_)
+    vel(1:2)=[z(mom_p_),z(mom_a_)]
+    vel(3)=vel(1)+alpha_charge_fraction(rp,ra)*(vel(2)-vel(1))
+    pe=z(ee_)
+    pi_i=z(e_)-pe
+    pa=pi_i*ra/(4*rp+ra)
+    pp=pi_i-pa
+    q(1:nw-6)=z(7:nw)
+    if (hhe_ion_only) then
+      t=hhe_temperatures(z,.true.)
+      call local_kernel(z,t,res,k)
+      ! The gradient part is already in both STS energy fluxes.
+      q(3)=(k%s(3)*(vel(2)-vel(1))/unit_pressure-dot_product(k%mat(3,1:2),q(1:2)))/k%mat(3,3)
+    end if
+    flux(rho_p_)=rp*vel(1)
+    flux(rho_a_)=ra*vel(2)
+    flux(mom_p_)=rp*vel(1)**2+pp+pe
+    flux(mom_a_)=ra*vel(2)**2+pa
+    flux(e_)=(0.5d0*rp*vel(1)**2+2.5d0*pp)*vel(1)+(0.5d0*ra*vel(2)**2+2.5d0*pa)*vel(2)+ &
+             2.5d0*pe*vel(3)+sum(q)
+    flux(ee_)=1.5d0*pe*vel(3)+q(3)
+    flux(7:nw)=q(1:nw-6)*vel(1:nw-6)
+  end subroutine moment_flux
+
+  subroutine smooth_flux(lo,hi,first,last,z,f)
+    integer, intent(in) :: lo,hi,first,last
+    double precision, intent(in) :: z(lo:hi,nw)
+    double precision, intent(inout) :: f(lo:hi,nwflux)
+    double precision :: fc(first-1:last+2,nw),u(first-1:last+2,nw),damp
+    integer :: i
+    do i=first-1,last+2
+      call moment_flux(z(i,:),fc(i,:))
+      u(i,:)=z(i,:)
+      u(i,mom_p_)=fc(i,rho_p_)
+      u(i,mom_a_)=fc(i,rho_a_)
+      u(i,e_)=1.5d0*z(i,e_)+ion_kinetic(z(i,rho_p_),z(i,rho_a_),z(i,mom_p_),z(i,mom_a_))
+      u(i,ee_)=1.5d0*z(i,ee_)
+    end do
+    ! Fourth-order face derivative, weak fourth-difference filter at the ION speed.
+    do i=first,last
+      damp=0.015d0*sqrt((z(i,e_)+z(i+1,e_))/(z(i,rho_p_)+z(i,rho_a_)+z(i+1,rho_p_)+z(i+1,rho_a_)))
+      f(i,:)=(7*(fc(i,:)+fc(i+1,:))-(fc(i-1,:)+fc(i+2,:)))/12.d0+ &
+        damp*((u(i+2,:)-u(i-1,:))-3*(u(i+1,:)-u(i,:)))
+    end do
+  end subroutine smooth_flux
+
+  subroutine moment_source(lo,hi,first,last,z,w,x,step)
+    integer, intent(in) :: lo,hi,first,last
+    double precision, intent(in) :: z(lo:hi,nw),x(lo:hi,1),step
+    double precision, intent(inout) :: w(lo:hi,nw)
+    double precision :: field(first-2:last+2,6),g(6),drift,q(3),dq(3),dv(3),pe,force,work,heat,f
+    double precision :: grad(2),temp(2),factor,source,charge
+    type(hhe_response) :: res
+    type(hhe_moments) :: k
+    integer :: i,n
+    n=nw-6
+    factor=unit_pressure*unit_velocity
+    do i=first-2,last+2
+      field(i,1:2)=hhe_temperatures(z(i,:),.true.)
+      field(i,3:4)=[z(i,mom_p_),z(i,mom_a_)]
+      field(i,5)=electron_speed(z(i,:))
+      field(i,6)=z(i,ee_)
+    end do
+    do i=first,last
+      g=(8*(field(i+1,:)-field(i-1,:))-(field(i+2,:)-field(i-2,:)))/(12*cell_width)
+      grad=g(1:2)/unit_length
+      temp=field(i,1:2)
+      dv=g(3:5)
+      drift=(field(i,4)-field(i,3))*unit_velocity
+      q=0.d0
+      q(1:n)=factor*z(i,7:nw)
+      call local_kernel(z(i,:),temp,res,k)
+      call hhe_dynamic_rhs(res,k,grad,drift,q,hhe_ion_only,dq,force,work)
+      ! Proton momentum flux contains all pe. Redistribute only its derivative.
+      charge=alpha_charge_fraction(z(i,rho_p_),z(i,rho_a_))
+      source=unit_length*force/unit_pressure-charge*g(6)
+      w(i,mom_p_)=w(i,mom_p_)-step*source
+      w(i,mom_a_)=w(i,mom_a_)+step*source
+      heat=0.d0
+      if (hhe_heating=='user') heat=hhe_user_heating(x(i,1)*unit_length,global_time*unit_time,dt*unit_time)
+      work=work+res%exchange*(temp(1)-temp(2))
+      w(i,e_)=w(i,e_)+step*unit_time*heat/unit_pressure
+      w(i,ee_)=w(i,ee_)+step*(unit_time*(work+hhe_electron_fraction*heat)/unit_pressure-z(i,ee_)*dv(3))
+      w(i,7:nw)=w(i,7:nw)+step*(unit_time*dq(1:n)/(hhe_q_inertia*factor)-2.2d0*z(i,7:nw)*dv(1:n))
+    end do
+  end subroutine moment_source
+
   subroutine hhe_work_budget(budget)
     double precision, intent(out) :: budget(4)
     call MPI_ALLREDUCE(collision_budget,budget,4,MPI_DOUBLE_PRECISION,MPI_SUM,MPI_COMM_WORLD,ierrmpi)
@@ -1263,6 +1442,10 @@ contains
 
     if (qsourcesplit.or.qdt==0.d0) return
     active=.true.
+    if (dynamic) then
+      call moment_source(ixImin1,ixImax1,ixOmin1,ixOmax1,wCTprim,w,x,qdt)
+      return
+    end if
     work_integral=0.d0
     local_work=0.d0
     if (hhe_two_temperature) call hhe_save_difference(ixImin1,ixImax1,ixOmin1,ixOmax1,wCTprim)

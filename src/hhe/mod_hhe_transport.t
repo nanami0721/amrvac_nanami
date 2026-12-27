@@ -10,6 +10,10 @@ module mod_hhe_transport
 
   public :: hhe_response, hhe_k04_2t, hhe_electron_work, hhe_exchange
   ! Columns correspond to (grad Ti,grad Te,w), with signs already included.
+  type, public :: hhe_moments
+    real(real64) :: mat(3,3), s(3), beta(3)
+  end type hhe_moments
+  public :: hhe_dynamic_rhs
   type hhe_response
     real(real64) :: flow(3,3), ft(2), kstar, keff, pair(3,3), force(3,3,3)
     real(real64) :: b(3), speed2(3), pressure(3), exchange
@@ -158,7 +162,8 @@ contains
   !> SI coefficients for finite positive abundances. K04 (14),(20)-(26).
   !> Assemble in q/rho and scale columns to q. Keep the 1T endpoint
   !> implementation separate as an independent common-temperature limit.
-  pure subroutine hhe_k04_2t(ti,te,rho,y,ln_lambda,res,ok)
+  pure subroutine hhe_k04_2t(ti,te,rho,y,ln_lambda,res,ok,kernel)
+    type(hhe_moments), intent(out), optional :: kernel
     real(real64), intent(in) :: ti,te,rho,y,ln_lambda
     type(hhe_response), intent(out) :: res
     logical, intent(out) :: ok
@@ -220,6 +225,16 @@ contains
     do j=1,ns
       mat(:,j)=mat(:,j)/den(j)
     end do
+    if (present(kernel)) then
+      do i=1,ns
+        kernel%mat(i,:)=mat(i,:)*den(i)
+      end do
+      kernel%s=rhs(:,3)*den
+      kernel%beta= -sum(rhs(:,1:2),dim=2)*den
+      ok=all(ieee_is_finite(kernel%mat)).and.all(ieee_is_finite(kernel%s)).and. &
+          all(ieee_is_finite(kernel%beta)).and.kernel%mat(3,3)>0.d0
+      return
+    end if
     call solve_moments(mat,rhs,solved)
     if (.not.solved) return
     res%flow=rhs
@@ -246,6 +261,42 @@ contains
     res%ft=proj(1:2)
     ok=valid_drag(y,res%keff).and.all(ieee_is_finite(res%flow)).and.all(ieee_is_finite(res%ft))
   end subroutine hhe_k04_2t
+
+  ! Actual local central moments in SI. No steady response or effective drag.
+  pure subroutine hhe_dynamic_rhs(res,kernel,grad,w,q,ion_only,dq,force,power)
+    type(hhe_response), intent(in) :: res
+    type(hhe_moments), intent(in) :: kernel
+    real(real64), intent(in) :: grad(2),w
+    real(real64), intent(inout) :: q(3)
+    logical, intent(in) :: ion_only
+    real(real64), intent(out) :: dq(3),force,power
+    real(real64) :: v(3),df,x,y,du,r,h,cs,ct,cross
+    integer :: i,j
+    dq=kernel%s*w-kernel%beta*[grad(1),grad(1),grad(2)]
+    if (ion_only) q(3)=(dq(3)-dot_product(kernel%mat(3,1:2),q(1:2)))/kernel%mat(3,3)
+    dq=dq-matmul(kernel%mat,q)
+    force=0.d0
+    power=0.d0
+    v=q/res%pressure
+    do i=2,3
+      do j=1,i-1
+        df=res%b(i)-res%b(j)
+        du=df*w
+        x=res%speed2(i)/(res%speed2(i)+res%speed2(j))
+        y=res%speed2(j)/(res%speed2(i)+res%speed2(j))
+        r=-du+0.6d0*((1-5*x/7)*x*v(i)-(1-5*y/7)*y*v(j))
+        force=force+res%pair(i,j)*df*r
+        if (i/=e) cycle
+        ! Degree-two kinetic electron work. Thermal exchange added separately.
+        h=mass(j)/(mass(i)+mass(j))
+        cs=3*x*(35*x**2-10*h*x-60*x+14*h+21)/35
+        ct=3*y*(35*x**2-10*h*x-4*h)/35
+        cross=27*x*x*y*y*(5+h-11*x)/35
+        power=power+res%pair(i,j)*(-h*du*r+1.5d0*(x-h)*du**2+ &
+              du*(cs*v(i)+ct*v(j))+cross*v(i)*v(j))
+      end do
+    end do
+  end subroutine hhe_dynamic_rhs
 
   !> SI electron-ion thermal exchange per K, for nonlinear relaxation only.
   pure real(real64) function hhe_exchange(ti,te,np,na,ln_lambda) result(exchange)
