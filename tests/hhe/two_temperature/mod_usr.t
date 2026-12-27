@@ -2,7 +2,7 @@
 module mod_usr
   use mod_hhe, only: hhe_activate,hhe_energy,hhe_two_ion,hhe_two_temperature,rho_p_,mom_p_,rho_a_,mom_a_,e_,ee_, &
                      hhe_cap_count,hhe_temperatures,hhe_probe_budget,hhe_work_budget,hhe_delta_work
-  use mod_hhe_heat, only: hhe_sts_stats,hhe_heat_budget,hhe_electron_budget
+  use mod_hhe_heat, only: hhe_user_heating,hhe_sts_stats,hhe_heat_budget,hhe_electron_budget
   use mod_physics, only: phys_to_conserved,phys_to_primitive
   use mod_geometry, only: set_coordinate_system
   use mod_comm_lib, only: mpistop
@@ -16,11 +16,12 @@ module mod_usr
   double precision :: previous=0.d0,smallest=huge(1.d0),largest=0.d0
   integer :: prev_it=-1,next_save=0,io
   logical :: ready=.false.
+  double precision :: tau_s=1.d0, pulse_energy=0.d0
   character(len=16) :: problem='periodic'
 contains
   subroutine usr_init()
     integer :: n,fd,status
-    namelist /mode_test/ problem,eps_mode,sample_s,step_s,ti0,te0,drift0
+    namelist /mode_test/ problem,eps_mode,sample_s,step_s,ti0,te0,drift0,tau_s,pulse_energy
     do n=1,size(par_files)
       open(newunit=fd,file=trim(par_files(n)),status='old',action='read')
       read(fd,nml=mode_test,iostat=status)
@@ -28,6 +29,10 @@ contains
       if (status>0) call mpistop('Invalid mode_test')
     end do
     call set_coordinate_system('Cartesian')
+    if (problem=='pulse') then
+      if (tau_s<=0.d0.or.pulse_energy<0.d0) call mpistop('Invalid pulse')
+      hhe_user_heating=>pulse
+    end if
     call hhe_activate()
     usr_init_one_grid=>initialize_mode
     usr_before_main_loop=>prepare
@@ -48,7 +53,7 @@ contains
         ti=1.d6*(1.d0-eps_mode*cos(2.d0*acos(-1.d0)*x(i,1)/xprobmax1))
         te=ti
         dens=1.d6/ti
-      case('box')
+      case('box','pulse')
         ti=ti0
         te=te0
         dens=1.d0
@@ -71,6 +76,26 @@ contains
     end do
     call phys_to_conserved(ixG^L,ix^L,w,x)
   end subroutine initialize_mode
+
+  double precision function pulse(x,t,dt)
+    double precision, intent(in) :: x,t,dt
+    double precision, parameter :: pi0=acos(-1.d0)
+    double precision :: a,b,z,sinc0,g
+    pulse=0.d0
+    if (t>=tau_s.or.t+dt<0.d0) return
+    a=max(0.d0,t)/tau_s
+    b=min(tau_s,t+dt)/tau_s
+    if (dt==0.d0) then
+      g=2.d0*sin(pi0*a)**2/tau_s
+    else
+      ! Midpoint form of the exact integral, including clipped steps.
+      z=pi0*(b-a)
+      sinc0=1.d0
+      if (z>0.d0) sinc0=sin(z)/z
+      g=(b-a)*max(0.d0,1.d0-cos(pi0*(a+b))*sinc0)/dt
+    end if
+    pulse=pulse_energy*(1.d0-cos(2.d0*pi0*(x/unit_length-xprobmin1)/(xprobmax1-xprobmin1)))*g
+  end function pulse
 
   subroutine prepare()
     character(40) :: fname
@@ -104,6 +129,7 @@ contains
     double precision,intent(inout):: dtnew
     double precision :: ts,target
     ts=unit_time*global_time
+    if (problem=='pulse'.and.ts<tau_s) dtnew=min(dtnew,tau_s/(64.d0*unit_time))
     target=sample_s*(floor((ts+1.d-9)/sample_s)+1)
     dtnew=min(dtnew,step_s/unit_time,(target-ts)/unit_time)
   end subroutine cap_step

@@ -38,7 +38,12 @@ module mod_hhe_heat
   end type wall_stage
   type(wall_stage) :: stage_wall(4)
 
+  ! Callback arguments in SI. Return W/m^3 averaged over [t,t+dt],
+  ! or the instantaneous rate when dt=0 (adaptive step estimate).
   abstract interface
+    double precision function heating_profile(x,t,dt)
+      double precision, intent(in) :: x,t,dt
+    end function heating_profile
     subroutine reference_density(x,rhop,rhoa)
       double precision, intent(in) :: x
       double precision, intent(out) :: rhop,rhoa
@@ -49,6 +54,7 @@ module mod_hhe_heat
     end function reference_temperature
   end interface
 
+  procedure(heating_profile), pointer, public :: hhe_user_heating=>null()
   procedure(reference_density), pointer :: get_reference_density=>null()
   procedure(reference_temperature), pointer :: get_reference_temperature=>null()
   }
@@ -112,6 +118,8 @@ contains
       call mpistop('Unknown hhe_wall')
     end select
     select case(hhe_heating)
+    case('user')
+      if (.not.associated(hhe_user_heating)) call mpistop('HHe user heating missing')
     case('off','constant','initial_cooling')
     case default
       call mpistop('Unknown hhe_heating')
@@ -611,8 +619,9 @@ contains
   end function cooling_rate
 
   !> Instantaneous volume source rates in code units. Both rates are positive.
-  subroutine hhe_heat_cell_rates(pressure,rhop,rhoa,x,heating,cooling,te)
-    double precision, optional, intent(in) :: te
+  subroutine hhe_heat_cell_rates(pressure,rhop,rhoa,x,heating,cooling,te,step)
+    double precision, optional, intent(in) :: te,step
+    double precision :: dt_si
     double precision, intent(in) :: pressure,rhop,rhoa,x
     double precision, intent(out) :: heating,cooling
     double precision :: ref_rp,ref_ra
@@ -628,6 +637,11 @@ contains
       end if
     end if
     select case(hhe_heating)
+    case('user')
+      dt_si=0.d0
+      if (present(step)) dt_si=step*unit_time
+      heating=hhe_user_heating(x*unit_length,global_time*unit_time,dt_si)*unit_time/unit_pressure
+      if (.not.ieee_is_finite(heating).or.heating<0.d0) call mpistop('Invalid HHe user heating')
     case('constant')
       heating=hhe_heating_rate*unit_time/unit_pressure
     case('initial_cooling')
@@ -665,10 +679,10 @@ contains
         cv=cv2(2)
         thermal=w(i,ee_index)
         if (thermal<=0.d0) call mpistop('HHe cooling requires positive electron energy')
-        call hhe_heat_cell_rates((2.d0/3.d0)*thermal,rp,ra,x(i,1),heating,cooling,thermal/cv)
+        call hhe_heat_cell_rates((2.d0/3.d0)*thermal,rp,ra,x(i,1),heating,cooling,thermal/cv,qdt)
         add_i=qdt*heating*(1.d0-hhe_electron_fraction)
       else
-        call hhe_heat_cell_rates((2.d0/3.d0)*thermal,rp,ra,x(i,1),heating,cooling)
+        call hhe_heat_cell_rates((2.d0/3.d0)*thermal,rp,ra,x(i,1),heating,cooling,step=qdt)
       end if
       add=qdt*heating-add_i
       wanted=0.d0
