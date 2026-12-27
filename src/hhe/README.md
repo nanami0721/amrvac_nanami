@@ -14,19 +14,19 @@ thermal pressure.
 
 ## State, units, and forces
 
-`hhe_model` and `hhe_energy` in `&hhe_list` select the state layout at startup.
+`hhe_model`, `hhe_energy` and `hhe_two_temperature` in `&hhe_list` select the state layout at startup.
 
 | Model | Conserved variables | Primitive variables | Public slot indices |
 | --- | --- | --- | --- |
 | `diffusion` | `rho, m1, rhoa` | `rho, v1, rhoa` | `rho_, mom_, rho_a_` |
 | `two_ion`, `hhe_energy=.false.` (default) | `rhop, mp, rhoa, ma` | `rhop, vp, rhoa, va` | `rho_p_, mom_p_, rho_a_, mom_a_` |
 | `two_ion`, `hhe_energy=.true.` | `rhop, mp, rhoa, ma, e` | `rhop, vp, rhoa, va, p` | `rho_p_, mom_p_, rho_a_, mom_a_, e_` |
+| Same with `hhe_two_temperature=.true.` | append `ee` | append `pe` | append `ee_` |
 
 Here `rhop` and `rhoa` are proton and alpha mass densities. The electron
 number density is $n_e=n_p+2n_\alpha$. The electron velocity is
 $u_e=(n_pu_p+2n_\alpha u_\alpha)/n_e$ from zero parallel current.
-Electrons have negligible inertia, and all species share one temperature.
-The total pressure is
+Electrons have negligible inertia. In the default common-temperature model the total pressure is
 $p=k_B T(2n_p+3n_\alpha)$. Thus $c_T^2=(k_B T/m_p)(2-5Y/4)$ for a
 fixed mixture at He mass fraction $Y$. The two-ion Riemann solver uses
 a conservative bound on the coupled ion/electron pressure speeds.
@@ -147,6 +147,61 @@ walls impose zero total heat flux. A fixed explicit step is checked
 against the conductive stability limit. Volume heating and cooling
 use adaptive steps. `initial_cooling` fixes the heating to the
 loss rate of the analytic reference column evaluated at startup.
+
+## Independent electron temperature
+
+Enable `hhe_two_temperature=.true.` with `hhe_model='two_ion'`,
+`hhe_energy=.true.`, `hhe_transport='coulomb'` and `hhe_thermal_force=.true.`.
+Both ion densities must be strictly positive. Slot 5 still stores total
+energy or total pressure. Slot 6 stores electron **internal energy** or
+electron pressure. Set both primitive pressures before conversion.
+Use symmetric energy ghosts for both variables at reflecting walls.
+The physics identifier is `hhe_two_ion_2t`. Restart with the same layout,
+units and physics settings. The parameter file still supplies the closure.
+
+`hhe_temperatures(cell,primitive)` returns [Ti,Te] in K. The scalar
+`hhe_state_temperature` returns the heat-capacity weighted mean in K.
+Protons and alphas have independent velocities and share Ti. Charge
+flux determines electron advection. The electron equation contains
+compression, the electron heat flux and the electron share of collision
+work. The total energy already includes all internal conversion.
+
+The local coefficients follow Killie et al. (2004), equations 14 and
+20–26. The three steady heat flows use two independent gradient columns
+and a drift column. The default `hhe_work_mode='kinetic'` in `&hhe_list`
+uses the pair decomposition of Hunana (2025), C6 and C28, evaluated
+through degree two for the truncated Killie distribution (5).
+This extension depends on the chosen distribution. The K04 temperature
+exchange alone does not fix the quadratic terms. Sensitivity modes
+`mass`, `ions` and `capacity` respectively retain just the partner-mass
+share, deposit all work in ions or use heat capacities. All four keep
+the antisymmetric zeroth-order temperature exchange.
+
+Additional `&hhe_heat_list` settings apply to this mode.
+
+| Key | Meaning |
+| --- | --- |
+| `hhe_te_left`, `hhe_te_right` | Electron wall temperatures in K. Zero means inherit the corresponding ion value `hhe_t_left` or `hhe_t_right`. |
+| `hhe_electron_fraction` | Electron fraction of the imposed heat input, 0 to 1, default 1. Radiative losses use Te and debit both electron and total energy. |
+| `hhe_exchange_scale` | Multiplier of the two-way temperature exchange only. Use 1 for physical runs. |
+
+Use `explicit` or `sts` conduction for complete energy transport. The
+`off` setting is useful in homogeneous tests. It suppresses heat-flux
+divergence while retaining the moment response in the collision force.
+RKL2 updates both energy slots with fixed momenta. In 2T the full STS
+cycle follows advection (`sourcetype_sts=1`, the effective 2T default).
+The post-step hook integrates the forced temperature difference, with
+nonlinear midpoint rates. Keep `typesourcesplit='sfs'`. Do not use
+`sf` or `ssf` since they bypass that hook. The complete step is
+first order. Invalid internal energies abort the step.
+
+`hhe_electron_budget` in `mod_hhe_heat` returns the integrated electron
+wall inputs and signed temperature exchange. `hhe_work_budget` in
+`mod_hhe_phys` returns electron compression, electron work, pair work and
+the counterfactual kinetic loss at the no-collision endpoint. The last two
+can differ when the FV impulse also changes the drift. Both routines
+are collective and return code energies per area since process startup.
+See [the 1D tests](../../tests/hhe/two_temperature/README.md).
 
 ## Transport options and diagnostics
 

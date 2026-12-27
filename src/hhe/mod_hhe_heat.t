@@ -1,9 +1,9 @@
-!> Common-temperature thermal transport for the 1D fixed-grid H-He model.
+!> One- and two-temperature thermal transport for the 1D fixed-grid H-He model.
 module mod_hhe_heat
   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
   use mod_comm_lib, only: mpistop
   use mod_global_parameters
-  use mod_hhe_transport, only: hhe_k04_closure
+  use mod_hhe_transport, only: hhe_k04_closure, hhe_response, hhe_k04_2t, hhe_exchange
   use mod_physics, only: phys_refresh_after_sts
   use mod_radloss_tables, only: n_Dere, t_Dere, l_Dere_corona
   use mod_supertimestepping, only: sts_init, add_sts_method, set_error_handling_to_head, sts_app_id, &
@@ -14,7 +14,13 @@ module mod_hhe_heat
   {^IFONED
   public :: hhe_heat_activate, hhe_heat_check_params, hhe_heat_set_reference
   public :: hhe_heat_face, hhe_heat_get_dt, hhe_heat_record_explicit
-  public :: hhe_heat_check_explicit_step
+  public :: hhe_heat_check_explicit_step, hhe_temperatures, hhe_heat_face_2t
+  public :: hhe_save_difference, hhe_relax_after, hhe_electron_budget
+  double precision, public, protected :: hhe_te_left=0.d0,hhe_te_right=0.d0
+  double precision, public, protected :: hhe_electron_fraction=1.d0,hhe_exchange_scale=1.d0
+  double precision :: exchanged=0.d0
+  double precision, allocatable :: old_difference(:,:)
+  integer :: ee_index=-1
   public :: hhe_heat_source, hhe_heat_cell_rates, hhe_heat_budget, hhe_dere_loss, hhe_sts_stats
 
   character(len=24), public, protected :: hhe_conduction='off', hhe_wall='adiabatic', hhe_heating='off'
@@ -22,7 +28,7 @@ module mod_hhe_heat
   logical, public, protected :: hhe_cooling=.false.
   double precision, parameter :: boltzmann=1.380649d-23, explicit_safety=0.8d0
   double precision :: coulomb_log, cell_width
-  double precision :: wall_heat(2)=0.d0, heat_added=0.d0, rad_removed=0.d0, rad_limited=0.d0
+  double precision :: wall_heat(4)=0.d0, heat_added=0.d0, rad_removed=0.d0, rad_limited=0.d0
   integer :: energy_index, rp_index, mp_index, ra_index, ma_index
   integer :: stages_checked=0
   double precision :: lowest_stage_temperature=bigdouble
@@ -30,7 +36,7 @@ module mod_hhe_heat
   type wall_stage
     double precision :: power, step, initial, previous, current
   end type wall_stage
-  type(wall_stage) :: stage_wall(2)
+  type(wall_stage) :: stage_wall(4)
 
   abstract interface
     subroutine reference_density(x,rhop,rhoa)
@@ -50,13 +56,14 @@ module mod_hhe_heat
 contains
 
   {^IFONED
-  subroutine hhe_heat_activate(e_index,rhop_index,mp_in,rhoa_index,ma_in,ln_lambda)
-    integer, intent(in) :: e_index,rhop_index,mp_in,rhoa_index,ma_in
+  subroutine hhe_heat_activate(e_index,rhop_index,mp_in,rhoa_index,ma_in,ln_lambda,ee_in)
+    integer, intent(in) :: e_index,rhop_index,mp_in,rhoa_index,ma_in,ee_in
     double precision, intent(in) :: ln_lambda
     integer :: j,ierr
     namelist /hhe_heat_list/ hhe_conduction,hhe_wall,hhe_t_left,hhe_t_right, &
-        hhe_cooling,hhe_heating,hhe_heating_rate
+        hhe_cooling,hhe_heating,hhe_heating_rate,hhe_te_left,hhe_te_right,hhe_electron_fraction,hhe_exchange_scale
 
+    ee_index=ee_in
     energy_index=e_index
     rp_index=rhop_index
     mp_index=mp_in
@@ -70,6 +77,8 @@ contains
       if (ierr>0) call mpistop('Invalid &hhe_heat_list in '//trim(par_files(j)))
       close(unitpar)
     end do
+    if (hhe_te_left==0.d0) hhe_te_left=hhe_t_left
+    if (hhe_te_right==0.d0) hhe_te_right=hhe_t_right
   end subroutine hhe_heat_activate
 
   subroutine hhe_heat_set_reference(density_at,temperature_at)
@@ -80,9 +89,18 @@ contains
   end subroutine hhe_heat_set_reference
 
   subroutine hhe_heat_check_params(hhe_energy,hhe_transport)
+    use mod_source, only: sourcesplit,sourcesplit_sf,sourcesplit_ssf
     logical, intent(in) :: hhe_energy
     character(len=*), intent(in) :: hhe_transport
 
+    if (ee_index>0) then
+      if (.not.all(ieee_is_finite([hhe_te_left,hhe_te_right,hhe_electron_fraction,hhe_exchange_scale]))) &
+        call mpistop('HHe needs finite electron inputs')
+      if (hhe_electron_fraction<0.d0.or.hhe_electron_fraction>1.d0.or.hhe_exchange_scale<0.d0) &
+        call mpistop('HHe needs heating fraction in [0,1] and nonnegative exchange scale')
+      if (hhe_wall=='fixed'.and.min(hhe_te_left,hhe_te_right)<=0.d0) call mpistop('Invalid electron wall T')
+      if (sourcesplit==sourcesplit_sf.or.sourcesplit==sourcesplit_ssf) call mpistop('HHe 2T needs post-step hook')
+    end if
     select case(hhe_conduction)
     case('off','explicit','sts')
     case default
@@ -120,7 +138,8 @@ contains
   end subroutine hhe_heat_check_params
 
   subroutine hhe_heat_setup_sts()
-    integer :: j,ierr,sts_method,sts_ncycles,sourcetype_sts
+    use mod_supertimestepping, only: actual_type=>sourcetype_sts
+    integer :: j,ierr,sts_method,sts_ncycles,sourcetype_sts,nenergy
     double precision :: sts_dtpar
     namelist /sts_list/ sts_dtpar,sts_ncycles,sts_method,sourcetype_sts
 
@@ -129,7 +148,7 @@ contains
     sts_method=1
     sts_ncycles=1000
     sts_dtpar=0.5d0
-    sourcetype_sts=sourcetype_sts_split
+    sourcetype_sts=merge(sourcetype_sts_after,sourcetype_sts_split,ee_index>0)
     do j=1,size(par_files)
       open(unitpar,file=trim(par_files(j)),status='old',action='read',iostat=ierr)
       if (ierr/=0) call mpistop('HHe STS cannot open '//trim(par_files(j)))
@@ -148,8 +167,14 @@ contains
     end select
 
     call sts_init()
-    ! Stage values are total energy. Densities and momenta remain unchanged.
-    call add_sts_method(hhe_sts_get_dt,hhe_sts_rhs,energy_index,1,energy_index,1,.false.)
+    ! 2T uses a full post-FV step followed by the forced exchange solve.
+    nenergy=1
+    if (ee_index>0) then
+      if (sourcetype_sts/=sourcetype_sts_after) call mpistop('HHe 2T requires sourcetype_sts=1')
+      actual_type=sourcetype_sts_after
+      nenergy=2
+    end if
+    call add_sts_method(hhe_sts_get_dt,hhe_sts_rhs,energy_index,nenergy,energy_index,nenergy,.false.)
     call set_error_handling_to_head(hhe_sts_check_stage)
     phys_refresh_after_sts=.true.
   end subroutine hhe_heat_setup_sts
@@ -246,6 +271,78 @@ contains
     temperature=thermal/cv
   end function cell_temperature
 
+  pure function capacities(rp,ra) result(cv)
+    double precision, intent(in) :: rp,ra
+    double precision :: cv(2)
+    cv=1.5d0*boltzmann*unit_numberdensity*[rp+0.25d0*ra,rp+0.5d0*ra]/unit_pressure
+  end function capacities
+
+  !> [Ti,Te] in kelvin from either state layout.
+  function hhe_temperatures(cell,primitive) result(temp)
+    double precision, intent(in) :: cell(:)
+    logical, intent(in) :: primitive
+    double precision :: temp(2),cv(2),thermal,ee
+    if (ee_index<0) then
+      temp=cell_temperature(cell,primitive)
+      return
+    end if
+    cv=capacities(cell(rp_index),cell(ra_index))
+    ee=cell(ee_index)
+    if (primitive) then
+      thermal=1.5d0*cell(energy_index)
+      ee=1.5d0*ee
+    else
+      thermal=internal_energy(cell)
+    end if
+    if (minval(cv)<=0.d0.or.min(thermal-ee,ee)<=0.d0) call mpistop('HHe 2T nonpositive energy')
+    temp=[thermal-ee,ee]/cv
+    if (.not.all(ieee_is_finite(temp))) call mpistop('HHe 2T invalid temperature')
+  end function hhe_temperatures
+
+  !> Coupled gradient heat flux and absolute row sums of face conductance.
+  subroutine hhe_heat_face_2t(left,right,primitive,xf,ds,flux,bound)
+    double precision, intent(in) :: left(:),right(:),xf,ds
+    logical, intent(in) :: primitive
+    double precision, intent(out) :: flux(2),bound(2)
+    double precision :: tl(2),tr(2),tf(2),rp,ra,dist,k(2,2)
+    type(hhe_response) :: res
+    logical :: ok
+    integer :: side
+    side=wall_side(xf,ds)
+    flux=0.d0
+    bound=0.d0
+    if (side/=0.and.hhe_wall=='adiabatic') return
+    dist=ds
+    select case(side)
+    case(1)
+      tl=[hhe_t_left,hhe_te_left]
+      tr=hhe_temperatures(right,primitive)
+      rp=right(rp_index)
+      ra=right(ra_index)
+      dist=0.5d0*ds
+    case(2)
+      tl=hhe_temperatures(left,primitive)
+      tr=[hhe_t_right,hhe_te_right]
+      rp=left(rp_index)
+      ra=left(ra_index)
+      dist=0.5d0*ds
+    case default
+      tl=hhe_temperatures(left,primitive)
+      tr=hhe_temperatures(right,primitive)
+      rp=0.5d0*(left(rp_index)+right(rp_index))
+      ra=0.5d0*(left(ra_index)+right(ra_index))
+    end select
+    tf=0.5d0*(tl+tr)
+    call hhe_k04_2t(tf(1),tf(2),(rp+ra)*unit_density,ra/(rp+ra),coulomb_log,res,ok)
+    if (.not.ok) call mpistop('Bad 2T face response')
+    k(1,:)=-sum(res%flow(1:2,1:2),dim=1)
+    k(2,:)=-res%flow(3,1:2)
+    if (min(k(1,1),k(2,2))<=0.d0.or.k(1,1)*k(2,2)<=k(1,2)*k(2,1)) call mpistop('Bad 2T diffusion matrix')
+    k=k/(dist*unit_length*unit_pressure*unit_velocity)
+    flux=-matmul(k,tr-tl)
+    bound=sum(abs(k),dim=2)
+  end subroutine hhe_heat_face_2t
+
   !> Fetch only the physical neighbors at walls, since RKL2 skips physical ghosts.
   subroutine heat_stencil(w,ixImin1,ixImax1,ixOmin1,ixOmax1,ds,x,primitive,face_k,face_q)
     integer, intent(in) :: ixImin1,ixImax1,ixOmin1,ixOmax1
@@ -279,6 +376,20 @@ contains
     double precision :: face_k(ixOmin1-1:ixOmax1),face_q(ixOmin1-1:ixOmax1),k_sum
     integer :: i
 
+    double precision :: prev(2),bound(2),q(2),cv(2)
+    if (ee_index>0) then
+      dt_heat=bigdouble
+      prev=0.d0
+      do i=ixOmin1-1,ixOmax1
+        call hhe_heat_face_2t(w(i,:),w(i+1,:),primitive,0.5d0*(x(i,1)+x(i+1,1)),ds,q,bound)
+        if (i>=ixOmin1) then
+          cv=capacities(w(i,rp_index),w(i,ra_index))
+          dt_heat=min(dt_heat,ds/max(maxval((prev+bound)/cv),tiny(1.d0)))
+        end if
+        prev=bound
+      end do
+      return
+    end if
     call heat_stencil(w,ixImin1,ixImax1,ixOmin1,ixOmax1,ds,x,primitive,face_k,face_q)
     dt_heat=bigdouble
     do i=ixOmin1,ixOmax1
@@ -302,7 +413,19 @@ contains
     double precision :: face_k(ixOmin1-1:ixOmax1),face_q(ixOmin1-1:ixOmax1)
     integer :: i
 
-    call heat_stencil(w,ixImin1,ixImax1,ixOmin1,ixOmax1,cell_width,x,.false.,face_k,face_q)
+    double precision :: flux(2),bound(2),qe(ixOmin1-1:ixOmax1)
+    if (ee_index>0) then
+      do i=ixOmin1-1,ixOmax1
+        call hhe_heat_face_2t(w(i,:),w(i+1,:),.false.,0.5d0*(x(i,1)+x(i+1,1)),cell_width,flux,bound)
+        face_q(i)=sum(flux)
+        qe(i)=flux(2)
+      end do
+      do i=ixOmin1,ixOmax1
+        wres(i,ee_index)=(qe(i-1)-qe(i))/cell_width
+      end do
+    else
+      call heat_stencil(w,ixImin1,ixImax1,ixOmin1,ixOmax1,cell_width,x,.false.,face_k,face_q)
+    end if
     do i=ixOmin1,ixOmax1
       wres(i,energy_index)=(face_q(i-1)-face_q(i))/cell_width
     end do
@@ -310,10 +433,18 @@ contains
     if (wall_side(0.5d0*(x(ixOmin1-1,1)+x(ixOmin1,1)),cell_width)==1) then
       stage_wall(1)%power=face_q(ixOmin1-1)
       stage_wall(1)%step=my_dt
+      if (ee_index>0) then
+        stage_wall(3)%power=qe(ixOmin1-1)
+        stage_wall(3)%step=my_dt
+      end if
     end if
     if (wall_side(0.5d0*(x(ixOmax1,1)+x(ixOmax1+1,1)),cell_width)==2) then
       stage_wall(2)%power=-face_q(ixOmax1)
       stage_wall(2)%step=my_dt
+      if (ee_index>0) then
+        stage_wall(4)%power=-qe(ixOmax1)
+        stage_wall(4)%step=my_dt
+      end if
     end if
   end subroutine hhe_sts_rhs
 
@@ -368,6 +499,7 @@ contains
         call mpistop(trim(failure))
       end if
       t_min=min(t_min,thermal/cv)
+      if (ee_index>0) t_min=min(t_min,minval(hhe_temperatures(w(i,:),.false.)))
     end do
     !$OMP CRITICAL(hhe_stage_temperature)
     lowest_stage_temperature=min(lowest_stage_temperature,t_min)
@@ -376,6 +508,10 @@ contains
     if (block%igrid==igrids_active(1)) stages_checked=stages_checked+1
     if (wall_side(0.5d0*(x(ixOmin1-1,1)+x(ixOmin1,1)),cell_width)==1) call rkl2_wall_budget(1,step)
     if (wall_side(0.5d0*(x(ixOmax1,1)+x(ixOmax1+1,1)),cell_width)==2) call rkl2_wall_budget(2,step)
+    if (ee_index>0) then
+      if (wall_side(0.5d0*(x(ixOmin1-1,1)+x(ixOmin1,1)),cell_width)==1) call rkl2_wall_budget(3,step)
+      if (wall_side(0.5d0*(x(ixOmax1,1)+x(ixOmax1+1,1)),cell_width)==2) call rkl2_wall_budget(4,step)
+    end if
   end subroutine hhe_sts_check_stage
 
   !> Cumulative RKL2 applications, stages and minimum accepted stage T (K).
@@ -399,7 +535,7 @@ contains
     integer, intent(in) :: ixImin1,ixImax1,ixOmin1,ixOmax1
     double precision, intent(in) :: w(ixImin1:ixImax1,nw),ds,x(ixImin1:ixImax1,1)
     double precision, intent(inout) :: dtnew
-    double precision :: heating,cooling
+    double precision :: heating,cooling,t(2),rate
     integer :: i
 
     if (hhe_conduction=='explicit') &
@@ -408,6 +544,13 @@ contains
 
     ! Limit fractional changes to the current thermal reservoir per step.
     do i=ixOmin1,ixOmax1
+      if (ee_index>0) then
+        t=hhe_temperatures(w(i,:),.true.)
+        call hhe_heat_cell_rates(w(i,energy_index),w(i,rp_index),w(i,ra_index),x(i,1),heating,cooling,t(2))
+        rate=max(heating,cooling)
+        if (rate>0.d0) dtnew=min(dtnew,0.15d0*min(w(i,ee_index),w(i,energy_index)-w(i,ee_index))/rate)
+        cycle
+      end if
       call hhe_heat_cell_rates(w(i,energy_index),w(i,rp_index),w(i,ra_index),x(i,1),heating,cooling)
       if (max(heating,cooling)>0.d0) dtnew=min(dtnew,0.15d0*w(i,energy_index)/max(heating,cooling))
     end do
@@ -422,7 +565,8 @@ contains
     if (qdt>dt_limit*(1.d0+16.d0*epsilon(1.d0))) call mpistop('HHe fixed step exceeds explicit heat limit')
   end subroutine hhe_heat_check_explicit_step
 
-  subroutine hhe_heat_record_explicit(qt,qdt,xf,q)
+  subroutine hhe_heat_record_explicit(qt,qdt,xf,q,qe)
+    double precision, optional, intent(in) :: qe
     double precision, intent(in) :: qt,qdt,xf,q
     integer :: side
 
@@ -431,6 +575,10 @@ contains
     if (side==0) return
     !$OMP ATOMIC UPDATE
     wall_heat(side)=wall_heat(side)+dble(3-2*side)*qdt*q
+    if (present(qe)) then
+      !$OMP ATOMIC UPDATE
+      wall_heat(side+2)=wall_heat(side+2)+dble(3-2*side)*qdt*qe
+    end if
   end subroutine hhe_heat_record_explicit
 
   !> Fixed Dere_corona n_e n_p loss function in W m^3.
@@ -463,14 +611,22 @@ contains
   end function cooling_rate
 
   !> Instantaneous volume source rates in code units. Both rates are positive.
-  subroutine hhe_heat_cell_rates(pressure,rhop,rhoa,x,heating,cooling)
+  subroutine hhe_heat_cell_rates(pressure,rhop,rhoa,x,heating,cooling,te)
+    double precision, optional, intent(in) :: te
     double precision, intent(in) :: pressure,rhop,rhoa,x
     double precision, intent(out) :: heating,cooling
     double precision :: ref_rp,ref_ra
 
     heating=0.d0
     cooling=0.d0
-    if (hhe_cooling) cooling=cooling_rate(1.5d0*pressure/heat_capacity(rhop,rhoa),rhop,rhoa)
+    if (hhe_cooling) then
+      if (present(te)) then
+        cooling=cooling_rate(te,rhop,rhoa)
+      else
+        if (ee_index>0) call mpistop('2T cooling requires Te')
+        cooling=cooling_rate(1.5d0*pressure/heat_capacity(rhop,rhoa),rhop,rhoa)
+      end if
+    end if
     select case(hhe_heating)
     case('constant')
       heating=hhe_heating_rate*unit_time/unit_pressure
@@ -488,7 +644,7 @@ contains
     logical, intent(in) :: qsourcesplit
     logical, intent(inout) :: active
     double precision :: rp,ra,cv,thermal,t_floor,e_floor,t_mid,heating,cooling,add,loss,wanted
-    double precision :: added,removed,limited
+    double precision :: added,removed,limited,cv2(2),add_i
     integer :: i
 
     if (qsourcesplit.or.qdt==0.d0.or.(.not.hhe_cooling.and.hhe_heating=='off')) return
@@ -503,8 +659,18 @@ contains
       thermal=internal_energy(w(i,:))
       if (.not.all(ieee_is_finite([cv,thermal])).or.min(cv,thermal)<=0.d0) &
         call mpistop('HHe heat sources require positive heat capacity and thermal energy')
-      call hhe_heat_cell_rates((2.d0/3.d0)*thermal,rp,ra,x(i,1),heating,cooling)
-      add=qdt*heating
+      add_i=0.d0
+      if (ee_index>0) then
+        cv2=capacities(rp,ra)
+        cv=cv2(2)
+        thermal=w(i,ee_index)
+        if (thermal<=0.d0) call mpistop('HHe cooling requires positive electron energy')
+        call hhe_heat_cell_rates((2.d0/3.d0)*thermal,rp,ra,x(i,1),heating,cooling,thermal/cv)
+        add_i=qdt*heating*(1.d0-hhe_electron_fraction)
+      else
+        call hhe_heat_cell_rates((2.d0/3.d0)*thermal,rp,ra,x(i,1),heating,cooling)
+      end if
+      add=qdt*heating-add_i
       wanted=0.d0
       loss=0.d0
       if (hhe_cooling) then
@@ -517,6 +683,8 @@ contains
         end if
         loss=min(wanted,max(0.d0,(thermal-e_floor)+add))
       end if
+      if (ee_index>0) w(i,ee_index)=w(i,ee_index)+(add-loss)
+      add=add+add_i
       w(i,energy_index)=w(i,energy_index)+(add-loss)
       added=added+add
       removed=removed+loss
@@ -531,6 +699,98 @@ contains
     rad_limited=rad_limited+cell_width*limited
   end subroutine hhe_heat_source
 
+  !> One scratch array, local to this rank, overwritten every Forward Euler
+  !> step. No checkpoint dependence and no assumption on the block ordering.
+  subroutine hhe_save_difference(ixImin1,ixImax1,ixOmin1,ixOmax1,w)
+    integer, intent(in) :: ixImin1,ixImax1,ixOmin1,ixOmax1
+    double precision, intent(in) :: w(ixImin1:ixImax1,nw)
+    double precision :: temp(2)
+    integer :: i
+    !$OMP CRITICAL(hhe_allocate_scratch)
+    if (.not.allocated(old_difference)) allocate(old_difference(ixImin1:ixImax1,max_blocks))
+    !$OMP END CRITICAL(hhe_allocate_scratch)
+    do i=ixOmin1,ixOmax1
+      temp=hhe_temperatures(w(i,:),.true.)
+      old_difference(i,block%igrid)=temp(2)-temp(1)
+    end do
+  end subroutine hhe_save_difference
+
+  !> Frozen forced exponential, with a predicted midpoint for the nonlinear
+  !> exchange coefficient. delta is the unrelaxed temperature difference
+  !> increment from ALL the other operators, including the entire STS cycle.
+  pure double precision function relax_step(d0,delta,z) result(d1)
+    double precision, intent(in) :: d0,delta,z
+    double precision :: phi
+    if (z<1.d-4) then
+      phi=1.d0-z*(0.5d0-z*(1.d0/6.d0-z/24.d0))
+    else
+      phi=(1.d0-exp(-z))/z
+    end if
+    d1=exp(-z)*d0+phi*delta
+  end function relax_step
+
+  subroutine hhe_relax_after(qdt,qt,active)
+    double precision, intent(in) :: qdt,qt
+    logical, intent(inout) :: active
+    double precision :: cv(2),tc(2),avg,delta,d0,d1,dm,rate,z,newe,rp,ra,np0,na0,factor,slope(2)
+    integer :: j,ig,i,nsub,l
+    active=.true.
+    do j=1,igridstail_active
+      ig=igrids_active(j)
+      do i=ixMlo1,ixMhi1
+        associate(cell=>ps(ig)%w(i,:))
+          tc=hhe_temperatures(cell,.false.)
+          if (hhe_exchange_scale==0.d0) cycle
+          rp=cell(rp_index)
+          ra=cell(ra_index)
+          np0=rp*unit_numberdensity
+          na0=ra*0.25d0*unit_numberdensity
+          cv=capacities(rp,ra)
+          avg=dot_product(tc,cv)/sum(cv)
+          slope=[-cv(2),cv(1)]/sum(cv)
+          d0=old_difference(i,ig)
+          delta=tc(2)-tc(1)-d0
+          factor=hhe_exchange_scale*qdt*unit_time*sum(1.d0/cv)/unit_pressure
+          tc=avg+slope*d0
+          if (minval(tc)<=0.d0) call mpistop('HHe exchange predictor needs smaller FV step')
+          z=factor*hhe_exchange(tc(1),tc(2),np0,na0,coulomb_log)
+          nsub=1
+          ! Only refine a varying coefficient. In the stiff, near-equilibrium
+          ! regime one exponential already captures the equilibrium asymptote.
+          if (abs(d0)+abs(delta)>0.01d0*avg) nsub=ceiling(min(64.d0,max(1.d0,20*z)))
+          factor=factor/dble(nsub)
+          delta=delta/dble(nsub)
+          do l=1,nsub
+            if (l>1) then
+              tc=avg+slope*d0
+              z=factor*hhe_exchange(tc(1),tc(2),np0,na0,coulomb_log)
+            else
+              z=z/dble(nsub)
+            end if
+            dm=relax_step(d0,0.5d0*delta,0.5d0*z)
+            tc=avg+slope*dm
+            if (minval(tc)<=0.d0) call mpistop('HHe exchange midpoint needs smaller FV step')
+            rate=factor*hhe_exchange(tc(1),tc(2),np0,na0,coulomb_log)
+            d1=relax_step(d0,delta,rate)
+            if (minval(avg+slope*d1)<=0.d0.or..not.ieee_is_finite(d1)) call mpistop('HHe bad exchange step')
+            d0=d1
+          end do
+          newe=cv(2)*(avg+slope(2)*d0)
+          exchanged=exchanged+cell_width*(newe-cell(ee_index))
+          cell(ee_index)=newe
+        end associate
+      end do
+    end do
+  end subroutine hhe_relax_after
+
+  subroutine hhe_electron_budget(walls,transfer)
+    double precision, intent(out) :: walls(2),transfer
+    double precision :: combined(3)
+    call MPI_ALLREDUCE([wall_heat(3:4),exchanged],combined,3,MPI_DOUBLE_PRECISION,MPI_SUM,MPI_COMM_WORLD,ierrmpi)
+    walls=combined(1:2)
+    transfer=combined(3)
+  end subroutine hhe_electron_budget
+
   !> Cumulative integrated code energies since the start of the current run.
   !> Wall flux is positive into the column, radiative loss positive out of it.
   !> The floor diagnostic is the candidate loss that the cooling cap prevented.
@@ -539,7 +799,7 @@ contains
     double precision, intent(out) :: wall_left,wall_right,heating,cooling,floor
     double precision :: local_budget(5),budget(5)
 
-    local_budget=[wall_heat,heat_added,rad_removed,rad_limited]
+    local_budget=[wall_heat(1:2),heat_added,rad_removed,rad_limited]
     call MPI_ALLREDUCE(local_budget,budget,5,MPI_DOUBLE_PRECISION,MPI_SUM,MPI_COMM_WORLD,ierrmpi)
     wall_left=budget(1)
     wall_right=budget(2)

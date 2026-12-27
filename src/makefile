@@ -455,6 +455,7 @@ mod_hhe_heat.o: mod_global_parameters.mod
 mod_hhe_heat.o: mod_hhe_transport.mod
 mod_hhe_heat.o: mod_physics.mod
 mod_hhe_heat.o: mod_radloss_tables.mod
+mod_hhe_heat.o: mod_source.mod
 mod_hhe_heat.o: mod_supertimestepping.mod
 mod_hhe_phys.o: mod_comm_lib.mod
 mod_hhe_phys.o: mod_global_parameters.mod

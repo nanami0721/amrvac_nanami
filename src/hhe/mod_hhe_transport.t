@@ -1,4 +1,4 @@
-!> Local transport for a fully ionized, common-temperature H-He mixture.
+!> Local transport for a fully ionized, one- or two-temperature H-He mixture.
 !> Inputs and outputs are SI. Species arrays are ordered p, alpha, e.
 module mod_hhe_transport
   use, intrinsic :: iso_fortran_env, only: real64
@@ -7,6 +7,13 @@ module mod_hhe_transport
   private
 
   public :: hhe_coulomb_drag, hhe_pressure_drive, hhe_k04_closure
+
+  public :: hhe_response, hhe_k04_2t, hhe_electron_work, hhe_exchange
+  ! Columns correspond to (grad Ti,grad Te,w), with signs already included.
+  type hhe_response
+    real(real64) :: flow(3,3), ft(2), kstar, keff, pair(3,3), force(3,3,3)
+    real(real64) :: b(3), speed2(3), pressure(3), exchange
+  end type hhe_response
 
   integer, parameter :: p = 1, alpha = 2, e = 3, ns = 3
   real(real64), parameter :: k_b = 1.380649e-23_real64
@@ -148,6 +155,160 @@ contains
     ok = .true.
   end subroutine hhe_k04_closure
 
+  !> SI coefficients for finite positive abundances. K04 (14),(20)-(26).
+  !> Assemble in q/rho and scale columns to q. Keep the 1T endpoint
+  !> implementation separate as an independent common-temperature limit.
+  pure subroutine hhe_k04_2t(ti,te,rho,y,ln_lambda,res,ok)
+    real(real64), intent(in) :: ti,te,rho,y,ln_lambda
+    type(hhe_response), intent(out) :: res
+    logical, intent(out) :: ok
+    real(real64) :: den(ns),n(ns),temp(ns),nu(ns,ns),mat(ns,ns),rhs(ns,3),proj(3)
+    real(real64) :: a,h,tr,x1,x2,z,mu,rate,coef,cen,db,e1,e4,drive,kt
+    integer :: i,j
+    logical :: solved
+
+    ok=.false.
+    if (.not.valid_state(ti,rho,y,ln_lambda).or..not.valid_state(te,rho,y,ln_lambda)) return
+    if (y<=0.d0.or.y>=1.d0) return
+    temp=[ti,ti,te]
+    n(1:2)=rho*[1.d0-y,y]/mass(1:2)
+    n(e)=n(p)+2.d0*n(alpha)
+    den=mass*n
+    res%b=[-y,1.d0-y,-y*(1.d0-y)/(2.d0-y)]
+    res%speed2=k_b*temp/mass
+    res%pressure=k_b*temp*n
+    do i=1,ns
+      do j=i,ns
+        a=mass(i)/(mass(i)+mass(j))
+        h=mass(j)/(mass(i)+mass(j))
+        mu=mass(i)*h
+        kt=k_b*(h*temp(i)+a*temp(j))
+        rate=coulomb_prefactor*ln_lambda*sqrt(mu)*(abs_charge(i)*abs_charge(j))**2/(kt*sqrt(kt))
+        res%pair(i,j)=rate*n(i)*n(j)
+        res%pair(j,i)=res%pair(i,j)
+        nu(i,j)=rate*n(j)/mass(i)
+        nu(j,i)=rate*n(i)/mass(j)
+      end do
+    end do
+    res%exchange=sum(3.d0*k_b*res%pair(e,1:2)/(mass(e)+mass(1:2)))
+    mat=0.d0
+    rhs=0.d0
+    do i=1,ns
+      mat(i,i)=16.d0*nu(i,i)/35.d0
+      rhs(i,merge(2,1,i==e))=-2.5d0*res%speed2(i)*k_b/mass(i)
+      do j=1,ns
+        if (i==j) cycle
+        a=mass(i)/(mass(i)+mass(j))
+        h=mass(j)/(mass(i)+mass(j))
+        tr=h*temp(i)+a*temp(j)
+        x1=h*temp(i)/tr
+        x2=a*temp(j)/tr
+        z=a*temp(j)/temp(i)
+        e1=-12.d0/35-18*x2/35-9*x2**2/14+4.5d0*x2**3+8*h/35+z*(24.d0/35+0.6d0*x2-9*x2**2/7)
+        ! E4 + (3/2)X[1-5(1-X)/7]. Cancel the two low powers
+        ! analytically, especially important for the ion <- electron entry.
+        e4=x1*(4.5d0*x1**2-h*(18.d0/35.d0+9*x1/7))
+        cen=1.5d0*x1
+        mat(i,i)=mat(i,i)+nu(i,j)*(e1+cen*(1.d0-5*x1/7))
+        mat(i,j)=-nu(i,j)*e4
+        drive=-3*h*(1.d0-1.5d0*temp(i)/tr)*res%speed2(i)
+        rhs(i,3)=rhs(i,3)+nu(i,j)*drive*(res%b(i)-res%b(j))
+      end do
+    end do
+    ! Switch to physical fluxes before pivoting. This removes the large
+    ! q_e/rho_e to q_alpha/rho_alpha dynamic range of cross responses.
+    do j=1,ns
+      mat(:,j)=mat(:,j)/den(j)
+    end do
+    call solve_moments(mat,rhs,solved)
+    if (.not.solved) return
+    res%flow=rhs
+    do j=1,ns
+      rhs(j,:)=res%flow(j,:)/den(j)
+    end do
+    res%force=0.d0
+    res%kstar=0.d0
+    proj=0.d0
+    do i=1,ns-1
+      do j=i+1,ns
+        db=res%b(i)-res%b(j)
+        coef=1.d0/(res%speed2(i)+res%speed2(j))
+        x1=coef*res%speed2(i)
+        x2=coef*res%speed2(j)
+        res%force(i,j,:)=res%pair(i,j)*0.6d0*coef*((1.d0-5*x1/7)*rhs(i,:)-(1.d0-5*x2/7)*rhs(j,:))
+        res%force(i,j,3)=res%force(i,j,3)-res%pair(i,j)*db
+        res%force(j,i,:)=-res%force(i,j,:)
+        proj=proj+db*res%force(i,j,:)
+        res%kstar=res%kstar+db**2*res%pair(i,j)
+      end do
+    end do
+    res%keff=-proj(3)
+    res%ft=proj(1:2)
+    ok=valid_drag(y,res%keff).and.all(ieee_is_finite(res%flow)).and.all(ieee_is_finite(res%ft))
+  end subroutine hhe_k04_2t
+
+  !> SI electron-ion thermal exchange per K, for nonlinear relaxation only.
+  pure real(real64) function hhe_exchange(ti,te,np,na,ln_lambda) result(exchange)
+    real(real64), intent(in) :: ti,te,np,na,ln_lambda
+    real(real64) :: n(2),s,kt
+    integer :: j
+    n=[np,na]
+    exchange=0.d0
+    do j=1,2
+      s=mass(e)+mass(j)
+      kt=k_b*(mass(j)*te+mass(e)*ti)/s
+      exchange=exchange+3*k_b*coulomb_prefactor*ln_lambda*(np+2*na)*n(j)*abs_charge(j)**2 &
+           *sqrt(mass(e)*mass(j)/s)/(s*kt*sqrt(kt))
+    end do
+  end function hhe_exchange
+
+  !> Electron share, excluding the zeroth order temperature exchange.
+  !> Hunana (2025) C6,C28 with the K04 (5) VDF expanded through degree
+  !> two in drift and heat flux. Time average each quadratic with Var(w).
+  pure subroutine hhe_electron_work(res,grad,wm,varw,mode,qe,total)
+    type(hhe_response), intent(in) :: res
+    real(real64), intent(in) :: grad(2),wm,varw
+    character(len=*), intent(in) :: mode
+    real(real64), intent(out) :: qe,total
+    real(real64), parameter :: coeff(4)=[-3.d0,15.d0,-105.d0,945.d0]
+    real(real64) :: a,h,x,y,beta,ls(2),lt(2),db,avg(3),qw(3),dq1,dq2,qq,d2,cross
+    integer :: j,l,k
+
+    total=res%keff*(wm**2+varw)-dot_product(res%ft,grad)*wm
+    qe=0.d0
+    if (mode=='ions') return
+    if (mode=='capacity') then
+      qe=total*(res%pressure(e)/res%speed2(e)/m_e)/sum(res%pressure/res%speed2/mass)
+      return
+    end if
+    avg=matmul(res%flow,[grad,wm])/res%pressure
+    qw=res%flow(:,3)/res%pressure
+    do j=1,2
+      a=m_e/(m_e+mass(j))
+      h=mass(j)/(m_e+mass(j))
+      db=res%b(e)-res%b(j)
+      qe=qe-h*db*(wm*dot_product(res%force(e,j,:),[grad,wm])+varw*res%force(e,j,3))
+      if (mode=='mass') cycle
+      x=res%speed2(e)/(res%speed2(e)+res%speed2(j))
+      y=res%speed2(j)/(res%speed2(e)+res%speed2(j))
+      beta=a*x-h*y
+      ls=[x/5,x*x/35]
+      lt=[y/5,y*y/35]
+      d2=db**2*(wm*wm+varw)
+      dq1=db*(wm*avg(e)+varw*qw(e))
+      dq2=db*(wm*avg(j)+varw*qw(j))
+      qq=avg(e)*avg(j)+varw*qw(e)*qw(j)
+      cross=1.5d0*beta*d2
+      do l=1,2
+        cross=cross-coeff(l)*(ls(l)*dq1*((2*l+1)*a-(2*l+3)*beta)+lt(l)*dq2*((2*l+1)*h+(2*l+3)*beta))
+        do k=1,2
+          cross=cross-qq*ls(l)*lt(k)*coeff(l+k)*((2*(l+k)+3)*beta-a*(2*l+1)+h*(2*k+1))
+        end do
+      end do
+      qe=qe+res%pair(e,j)*cross
+    end do
+  end subroutine hhe_electron_work
+
   pure logical function valid_abundance(y)
     real(real64), intent(in) :: y
 
@@ -223,11 +384,11 @@ contains
     drag = pair_k(p,alpha) + delta_b(p,e)**2*pair_k(p,e) + delta_b(alpha,e)**2*pair_k(alpha,e)
   end function projected_drag
 
-  !> Row equilibration and partial pivoting for two right-hand sides.
+  !> Row equilibration and partial pivoting for multiple right-hand sides.
   pure subroutine solve_moments(matrix, rhs, ok)
-    real(real64), intent(inout) :: matrix(ns,ns), rhs(ns,2)
+    real(real64), intent(inout) :: matrix(ns,ns), rhs(:,:)
     logical, intent(out) :: ok
-    real(real64) :: row_scale, factor, matrix_row(ns), rhs_row(2)
+    real(real64) :: row_scale, factor, matrix_row(ns), rhs_row(size(rhs,2))
     integer :: i, k, pivot
 
     ok = .false.
