@@ -31,15 +31,30 @@ temperature gradients, mean drift and drift variance). Its output is
 designed for independent moment checks, with arrays in Fortran order.
 The comparisons use a Coulomb logarithm of 20.
 
+## Dynamic closure checks
+
+The `run.py` and `verify.py` suite above uses the original one-temperature
+and two-temperature C layouts. The same `mod_usr.t` also accepts the
+[dynamic I and D layouts](../../../src/hhe/README.md#dynamic-heat-fluxes)
+with separate input files. For `problem='pulse'` set `hhe_heating='user'`,
+`tau_s` in seconds and `pulse_energy` in J/m³ averaged over the domain.
+The driver starts the pulse with zero evolved heat fluxes. Keep each
+run in a fresh directory, including restarts.
+
 ## Stream layout
 
 Each `fields_NNNN.bin` record consists of native double precision values.
 The first 30 numbers are listed below with 1-based indices. The next
-`7*N` numbers are successive cells in block order. Each stores x, proton
+`7*N` numbers in the original layouts are cells in block order. Each stores x, proton
 density and momentum, alpha density and momentum, total energy, and
 electron internal energy. In 1T the last stream slot is padding. Merge
 ranks, sort by x, and convert from code units using the run's `amrvac.par`.
 N is the number of local cells, fixed in these tests.
+For I, append `qp, qa` to **each cell** (9 numbers per cell).
+For D, append `qp, qa, qe` (10 numbers per cell). The header still has
+30 numbers. For I and D use slots 1–9 for run diagnostics and compute
+energy budgets from the fields and heating profile. Slots 10–30 below
+describe the original budget diagnostics.
 
 | Slots | Contents |
 |---|---|

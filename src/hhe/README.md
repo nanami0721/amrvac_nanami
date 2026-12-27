@@ -1,9 +1,11 @@
 # One-dimensional H–He transport
 
 Use `setup.pl -d=1 -v=1`, import `mod_hhe` in the problem module, select
-Cartesian coordinates, and call `hhe_activate()` from `usr_init`. Set
-`refine_max_level=1`, `time_stepper='onestep'`,
-`time_integrator='Forward_Euler'`, `limiter='minmod'`, and
+Cartesian coordinates, and call `hhe_activate()` from `usr_init`.
+The default closure uses `time_stepper='onestep'` and
+`time_integrator='Forward_Euler'`. The [dynamic heat fluxes](#dynamic-heat-fluxes)
+use adaptive SSPRK3 and require periodic boundaries.
+Set `refine_max_level=1`, `limiter='minmod'`, and
 `flux_scheme='hll'` or `'tvdlf'`. Use the global timestep with
 `courantpar <= 0.5` and the default FV options. Periodicity applies to all
 flux variables. Sealed ends use symmetric density, antisymmetric
@@ -134,7 +136,7 @@ The optional `&hhe_heat_list` controls heat flux and volume sources.
 | `hhe_wall` | `adiabatic` (default) or `fixed` at sealed ends |
 | `hhe_t_left`, `hhe_t_right` | Positive fixed wall temperatures in K |
 | `hhe_cooling` | Enables fixed `Dere_corona` losses normalized by $n_e n_p$ |
-| `hhe_heating` | `off` (default), `constant`, `initial_cooling` |
+| `hhe_heating` | `off` (default), `constant`, `initial_cooling`, `user` |
 | `hhe_heating_rate` | Constant volumetric heating in W m⁻³ |
 
 Both conduction methods use the K04 temperature-gradient heat flux.
@@ -148,6 +150,13 @@ against the conductive stability limit. Volume heating and cooling
 use adaptive steps. `initial_cooling` fixes the heating to the
 loss rate of the analytic reference column evaluated at startup.
 
+For `hhe_heating='user'`, associate `hhe_user_heating` from `mod_hhe_heat`
+with a function of `(x,t,dt)` before calling `hhe_activate()`. Use meters
+and seconds. Return the nonnegative volume heating rate in W/m³ averaged
+over the step, or its instantaneous value at `dt=0`. The
+[pulse driver](../../tests/hhe/two_temperature/mod_usr.t) integrates a
+finite pulse over the part of the step that overlaps the heating interval.
+
 ## Independent electron temperature
 
 Enable `hhe_two_temperature=.true.` with `hhe_model='two_ion'`,
@@ -156,7 +165,7 @@ Both ion densities must be strictly positive. Slot 5 still stores total
 energy or total pressure. Slot 6 stores electron **internal energy** or
 electron pressure. Set both primitive pressures before conversion.
 Use symmetric energy ghosts for both variables at reflecting walls.
-The physics identifier is `hhe_two_ion_2t`. Restart with the same layout,
+The default physics identifier is `hhe_two_ion_2t`. Restart with the same layout,
 units and physics settings. The parameter file still supplies the closure.
 
 `hhe_temperatures(cell,primitive)` returns [Ti,Te] in K. The scalar
@@ -185,7 +194,7 @@ Additional `&hhe_heat_list` settings apply to this mode.
 | `hhe_electron_fraction` | Electron fraction of the imposed heat input, 0 to 1, default 1. Radiative losses use Te and debit both electron and total energy. |
 | `hhe_exchange_scale` | Multiplier of the two-way temperature exchange only. Use 1 for physical runs. |
 
-Use `explicit` or `sts` conduction for complete energy transport. The
+For the default `hhe_closure='C'`, use `explicit` or `sts` for complete energy transport. The
 `off` setting is useful in homogeneous tests. It suppresses heat-flux
 divergence while retaining the moment response in the collision force.
 RKL2 updates both energy slots with fixed momenta. In 2T the full STS
@@ -202,6 +211,33 @@ the counterfactual kinetic loss at the no-collision endpoint. The last two
 can differ when the FV impulse also changes the drift. Both routines
 are collective and return code energies per area since process startup.
 See [the 1D tests](../../tests/hhe/two_temperature/README.md).
+
+## Dynamic heat fluxes
+
+Choose `hhe_closure` in `&hhe_list` for the two-temperature model.
+The first six slots are unchanged. Initialize each additional heat flux
+in units of `unit_pressure * unit_velocity` in both state representations.
+
+| Closure | Evolved heat fluxes | `hhe_conduction` in `&hhe_heat_list` | Restart identifier |
+| --- | --- | --- | --- |
+| `C` (default) | None, all three fluxes are algebraic | `sts` with `sourcetype_sts=1` or `explicit` | `hhe_two_ion_2t` |
+| `I` | Proton and alpha (`qp_`, `qa_`) | `sts` with `sourcetype_sts=2` for split electron conduction | `hhe_2t_I` |
+| `D` | Proton, alpha and electron (`qp_`, `qa_`, `qe_`) | `off` because all three fluxes evolve explicitly | `hhe_2t_D` |
+
+The STS split setting belongs in `&sts_list`. For I and D use
+`time_stepper='threestep'`, `time_integrator='ssprk3'`, `dtpar=-1`,
+at least two ghost cells, and periodic boundaries for all 8 or 9 variables.
+Keep `hhe_work_mode='kinetic'`, `hhe_exchange_scale=1` and
+`hhe_q_inertia=1` for physical runs. Disable gravity, differential
+acceleration and cooling. Heating can be `off` or `user`. Restart with
+the original closure, units and heating parameters.
+
+The dynamic fluxes target smooth, positive states on a fixed uniform
+one-dimensional grid. The default spatial flux uses a central stencil
+with damping. `hhe_full_hll=.true.` is a dissipation check for D with
+HLL. Shock and wall tests are outside the validated dynamic regime.
+Check the actual STS stage count in time refinements of I. At small
+steps a single explicit stage can limit the time accuracy.
 
 ## Transport options and diagnostics
 
